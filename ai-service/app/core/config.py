@@ -49,11 +49,9 @@ class Settings:
 
     ocr_backend: str = os.getenv("OCR_BACKEND", "auto")
     ocr_enable_preprocess: bool = _get_bool("OCR_ENABLE_PREPROCESS", True)
-    ocr_mock_delay_seconds: float = _get_float("OCR_MOCK_DELAY_SECONDS", 0.2)
     ocr_low_confidence_threshold: float = _get_float("OCR_LOW_CONFIDENCE_THRESHOLD", 0.72)
 
-    llm_backend: str = os.getenv("LLM_BACKEND", "mock")
-    llm_mock_delay_seconds: float = _get_float("LLM_MOCK_DELAY_SECONDS", 0.2)
+    llm_backend: str = os.getenv("LLM_BACKEND", "openai_compatible")
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "").rstrip("/")
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
     openai_model: str = os.getenv("OPENAI_MODEL", "")

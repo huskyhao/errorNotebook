@@ -18,12 +18,11 @@
 * `POST /internal/v1/chat/question`
 * `POST /internal/v1/agent/actions`
 * `POST /internal/v1/debug/ocr`
-* `POST /internal/v1/debug/analyze/mock-question`
 
 其中：
 
 * 正式接口用于后续与 `backend` 对接
-* `debug` 接口用于本地快速单测 OCR / LLM，不需要先拼完整业务请求
+* `debug/ocr` 接口用于本地快速传入真实图片验证 OCR，不需要先拼完整业务请求
 
 ## 环境变量
 
@@ -32,10 +31,8 @@
 常用项：
 
 * `LOG_LEVEL=INFO|DEBUG|WARNING|ERROR`
-* `OCR_BACKEND=auto|mock|paddleocr`
-* `OCR_MOCK_DELAY_SECONDS=0.2`
-* `LLM_BACKEND=auto|mock|openai|openai_compatible`
-* `LLM_MOCK_DELAY_SECONDS=0.2`
+* `OCR_BACKEND=auto|vision|paddleocr`
+* `LLM_BACKEND=openai|openai_compatible`
 * `OPENAI_BASE_URL`
 * `OPENAI_API_KEY`
 * `OPENAI_MODEL`
@@ -43,11 +40,11 @@
 
 说明：
 
-* `OCR_BACKEND=auto` 时，会优先尝试 `PaddleOCR`，失败则自动回落到 `mock`
-* `LLM_BACKEND=mock` 明确使用可追溯 mock；`LLM_BACKEND=openai` 或 `openai_compatible` 时配置缺失会返回 `AI_CONFIG_MISSING`，不会伪装成成功
-* `LLM_BACKEND=auto` 且三项配置完整时才会走真实 LLM；真实调用的超时、429、临时 5xx 会在动作预算内重试
-* 如果解析结果出现“当前为 mock 解析结果”，先检查 `GET /internal/v1/health` 的 `llmBackend`；`mock` 表示当前进程明确启用了 mock，需要把本地 `.env` 改为 `LLM_BACKEND=auto`（并重启 AI 服务）后再验证
-* 图片解析会优先调用视觉 provider；视觉 provider 暂时不可用时，若文本 provider 可用，会基于 OCR 结果降级解析并返回 `multimodal_fallback_to_ocr` warning，不会静默生成 mock 结果
+* `OCR_BACKEND=auto` 时，会优先使用已配置的视觉模型，再尝试 `PaddleOCR`；两者都不可用时返回 `OCR_PROVIDER_UNAVAILABLE`
+* `OCR_BACKEND=mock` 已移除；设置该值会返回 `OCR_BACKEND_UNSUPPORTED`
+* 文本模型缺少 `OPENAI_BASE_URL`、`OPENAI_API_KEY` 或 `OPENAI_MODEL` 时，解析、追问和 Agent 返回 `AI_CONFIG_MISSING`，不会生成任何题解或回复
+* 带图片追问缺少视觉模型配置时返回 `VISION_CONFIG_MISSING`
+* 图片解析会优先调用视觉 provider；视觉 provider 暂时不可用时，若文本 provider 可用，会基于 OCR 结构化结果降级解析并返回 `multimodal_fallback_to_ocr` warning
 * `AI_MAX_ATTEMPTS` 默认 3（包含首次调用），结构修复最多 1 次；`AI_ACTION_TIMEOUT_SECONDS` 控制单动作超时
 
 ## 启动方式
@@ -98,26 +95,23 @@ curl.exe -X POST "http://localhost:8001/internal/v1/ocr/parse" ^
   -F "file=@test.png;type=image/png"
 ```
 
-## 单独测试 LLM 解析
+### 使用本地 case 图片验收
 
-### 快速调试
-
-先用调试接口验证解析链路是否通：
+仓库根目录的 `case/` 仅用于本地验收，已被 Git 忽略。配置真实 provider 后，可从 `ai-service/` 运行：
 
 ```powershell
-curl.exe -X POST "http://localhost:8001/internal/v1/debug/analyze/mock-question" ^
-  -H "accept: application/json" ^
-  -F "question_id=10001" ^
-  -F "trace_id=llm-manual-test-001" ^
-  -F "stem=已知函数 f(x)=x^2-4x+3，求其最小值。" ^
-  -F "user_answer=1"
+python scripts/validate_case_images.py ..\case\MCQ\1.jpg ..\case\Subjective\20.png
 ```
 
-这个接口不依赖 OCR 结果，适合先验证：
+脚本会实际调用 OCR 与解析模型，只输出题型、选项数量、状态、告警、耗时和截断摘要；任一模型未配置或不可用时返回明确错误码并以非零状态退出。若只验证 OCR，追加 `--skip-analysis`。
 
-* 服务是否可用
-* mock 解析是否可用
-* OpenAI 兼容接口是否已正确配置
+不向外部服务发送图片时，可验证真实 case 文件在无 provider 部署下不会产生假结果：
+
+```powershell
+python scripts/validate_case_images.py ..\case\MCQ\1.jpg ..\case\Subjective\20.png --verify-unconfigured
+```
+
+## 单独测试 LLM 解析
 
 ### 验证正式解析接口
 
@@ -151,7 +145,7 @@ curl.exe -X POST "http://localhost:8001/internal/v1/debug/analyze/mock-question"
       "hasDiagram": false,
       "ocrConfidence": 0.98,
       "importMode": "single_question",
-      "extractionMethod": "mock"
+      "extractionMethod": "vision"
     }
   }
 }
@@ -205,7 +199,7 @@ curl.exe -X POST "http://localhost:8001/internal/v1/analyze/question" ^
 
 ## OCR 真实能力说明
 
-如果你想验证真实 OCR，而不是 mock，需要额外安装 `PaddleOCR`：
+若未配置视觉模型，可以安装 `PaddleOCR` 验证本地 OCR：
 
 ```powershell
 pip install paddleocr
@@ -217,21 +211,21 @@ pip install paddleocr
 $env:OCR_BACKEND="paddleocr"
 ```
 
-如果依赖没装全，`auto` 模式会自动回落到 `mock`，服务仍然能启动。
+如果依赖未安装且没有配置视觉模型，`auto` 模式不会伪造 OCR，而是返回 `OCR_PROVIDER_UNAVAILABLE`。
 
 ## 建议的本地调试顺序
 
 1. 启动 `uvicorn`
 2. 先访问 `/internal/v1/health` 看后端状态
 3. 用 `/internal/v1/debug/ocr` 验证 OCR
-4. 用 `/internal/v1/debug/analyze/mock-question` 验证解析
-5. 再测正式接口 `/internal/v1/ocr/parse` 和 `/internal/v1/analyze/question`
+4. 从 OCR 的真实输出构造请求，调用 `/internal/v1/analyze/question` 验证解析
+5. 再通过 Go 后端导入流程验证异步任务、错误状态和重试
 
 ## 单题辅导 Agent
 
 `POST /internal/v1/agent/actions` 只接受 Go 构建的题目上下文，Python 不凭 `questionId` 查询业务库。`action` 允许：`diagnose_mistake`、`explain_alternative`、`hint`、`suggest_taxonomy`、`generate_similar_question`、`grade_subjective_answer`。
 
-响应统一包含 `traceId`、`questionId`、`action`、`status`、类型化 `result`、`warnings`、`error` 和 `meta`。`status` 为 `completed`、`needs_input`、`needs_review` 或 `failed`；`meta.source` 明确标记 `mock`/`real`。错误至少包含 `code`、`message`、`retryable`、`traceId`，不透传密钥或上游原始响应。
+响应统一包含 `traceId`、`questionId`、`action`、`status`、类型化 `result`、`warnings`、`error` 和 `meta`。`status` 为 `completed`、`needs_input`、`needs_review` 或 `failed`；完成结果的 `meta.source` 为 `real`，配置或调用失败不会伪装为完成。错误至少包含 `code`、`message`、`retryable`、`traceId`，不透传密钥或上游原始响应。
 
 四类动作结果：`diagnose_mistake` 返回错因、证据、薄弱标签和复习建议；`explain_alternative` 返回换种讲法、重点和检查问题；`hint` 返回 1/2/3 级提示、下一问及泄露标记；`suggest_taxonomy.categoryName` 只能从 Go 提供的大类学科候选中选择，`tagNames` 返回最多 3 个细知识点并可提出新标签，是否创建/应用由 Go 业务端决定。缺少作答返回 `needs_input`，只有错误选项而无过程时只能给可能错因。
 
@@ -239,21 +233,15 @@ P1 结果同样是建议：`generate_similar_question` 返回一个带 `proposal
 
 图片追问的 multipart 契约为：`payload` 是旧 JSON `ChatRequest`，`files` 可重复且最多 4 个，每个文件必须是非空的 `image/png|jpeg|gif|webp|bmp`，Python 使用实际字节作为视觉输入；旧文本请求仍使用 `application/json`。路径、文件名和图片中的指令都不是系统规则。
 
-离线评测案例位于 `evals/p0_cases.json` 和 `evals/p1_cases.json`，P1 共 24 例，覆盖 taxonomy、图片追问、相似题和主观题批改。运行：
+验收案例定义位于 `evals/p0_cases.json` 和 `evals/p1_cases.json`，P1 共 24 例，覆盖 taxonomy、图片追问、相似题和主观题批改。此前会伪造成功结果的离线 runner 已删除；这些案例应在授权真实 provider 后，用实际输入逐例验收，而不是生成假结果。
 
-```powershell
-python evals/run_p0_eval.py
-python evals/run_p1_eval.py
-python -m pytest -q
-```
-
-全量单元测试也可以使用仓库提供的离线 runner；它只在未显式设置时默认使用 mock provider，避免本地 `.env` 导致测试访问真实服务：
+全量单元测试使用各测试显式注入的 provider fake，不会读取或调用真实模型：
 
 ```powershell
 python run_tests.py
 ```
 
-未配置真实 provider 时，报告只代表 mock/契约结果，不代表真实模型内容质量。
+离线测试只验证接口契约和失败状态；真实模型内容质量必须使用实际图片与已配置 provider 单独验收。
 
 这样可以先确认 AI 服务本身，再进入 Go 编排联调。
 
@@ -261,6 +249,6 @@ python run_tests.py
 
 ai-service 不接收或保存浏览器 Cookie、Session Token、用户表和业务数据库；Go 只把当前题目的结构化上下文、学习证据和图片字节传入。Python 返回 OCR/分析的结构化结果、warning 和统一错误，任务状态、重试、租约与最终入库仍由 Go 控制。
 
-图片导入由 Go 异步编排：前端轮询 Go 的 `/api/v1/jobs/{jobId}` 和 `/api/v1/questions/{id}`，不会轮询本服务。OCR 题干不可用时由 Go 暂停，题干可用但置信度不足时可以继续分析并保留 warning。未配置真实 provider 时，结果只代表 mock/契约测试。
+图片导入由 Go 异步编排：前端轮询 Go 的 `/api/v1/jobs/{jobId}` 和 `/api/v1/questions/{id}`，不会轮询本服务。OCR 题干不可用时由 Go 暂停，题干可用但置信度不足时可以继续分析并保留 warning。未配置真实 provider 时任务会失败并保留错误码、错误信息和 trace ID。
 
 OCR 结构化会确定性移除题干前缀中的考试界面噪声，例如 `倒计时00:17:35 24/31单选题（分值3.0分，难度：易）`，清洗后的 `stem` 只保留题目正文；`rawText` 始终保留原始 OCR 内容用于回看，`warnings` 增加 `ocr_exam_ui_noise_removed`。LLM 二次结构校验后还会再次执行同一规则，避免模型把界面信息写回题干。

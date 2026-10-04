@@ -21,8 +21,16 @@ def context(**changes):
 
 
 class P1ActionsTest(unittest.IsolatedAsyncioTestCase):
-    async def test_similar_question_is_structured_and_needs_review_in_mock(self):
-        response = await AgentDispatcher().run(AgentActionRequest(
+    async def test_similar_question_is_structured_and_requires_review_when_needed(self):
+        class FakeClient:
+            async def create_structured_completion(self, *, system_prompt, user_prompt):
+                return ('{"proposalId":"proposal-7","sourceQuestionId":7,"sourceFingerprint":"sha256:source",'
+                        '"stem":"变式：斜面上物体的加速度是多少？","questionType":"calculation",'
+                        '"options":[],"answer":"a=3m/s^2","analysis":"分解受力并列牛顿第二定律。",'
+                        '"knowledgePoints":["牛顿定律"],"variationStrategy":"改变斜面角度",'
+                        '"warnings":[],"qualityStatus":"needs_review"}'), 0
+
+        response = await AgentDispatcher(client=FakeClient()).run(AgentActionRequest(
             traceId="similar", questionId=7, action="generate_similar_question",
             context=context(), params={"sourceFingerprint": "sha256:source"},
         ))
@@ -32,7 +40,16 @@ class P1ActionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(response.result.proposalId)
 
     async def test_subjective_grade_has_basis_and_bounded_score(self):
-        response = await AgentDispatcher().run(AgentActionRequest(
+        class FakeClient:
+            async def create_structured_completion(self, *, system_prompt, user_prompt):
+                return ('{"suggestedScore":6,"maxScore":10,"criteriaResults":['
+                        '{"name":"受力分析","maxScore":5,"score":3,"evidence":["已列出受力"]},'
+                        '{"name":"计算过程","maxScore":5,"score":3,"evidence":["已代入公式"]}],'
+                        '"strengths":["已列式"],"missingPoints":["需补充方向说明"],'
+                        '"feedback":"补充方向判断。","evidence":["userAnswer:a=2m/s^2"],'
+                        '"uncertainties":[],"confidence":0.7,"requiresHumanReview":true}'), 0
+
+        response = await AgentDispatcher(client=FakeClient()).run(AgentActionRequest(
             traceId="grade", questionId=7, action="grade_subjective_answer", context=context(),
             params={"maxScore": 10, "rubric": ["受力分析", "计算过程"]},
         ))
@@ -44,13 +61,13 @@ class P1ActionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.requiresHumanReview)
 
     async def test_grade_requires_basis_and_objective_is_rejected(self):
-        missing = await AgentDispatcher().run(AgentActionRequest(
+        missing = await AgentDispatcher(client=None).run(AgentActionRequest(
             traceId="missing", questionId=7, action="grade_subjective_answer", context=context(), params={"maxScore": 10},
         ))
         self.assertEqual(missing.status, "needs_input")
         objective = context()
         objective.question.questionType = "single_choice"
-        rejected = await AgentDispatcher().run(AgentActionRequest(
+        rejected = await AgentDispatcher(client=None).run(AgentActionRequest(
             traceId="objective", questionId=7, action="grade_subjective_answer", context=objective,
             params={"maxScore": 10, "standardAnswer": "A"},
         ))
@@ -58,6 +75,8 @@ class P1ActionsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_visual_chat_receives_actual_bytes_in_order(self):
         class FakeVision:
+            model = "test-vision"
+
             def __init__(self): self.images = None
             async def create_chat_completion_with_images(self, *, images, system_prompt, user_prompt):
                 self.images = images

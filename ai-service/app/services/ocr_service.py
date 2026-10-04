@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 
-from app.core.config import settings
 from app.core.logging import format_log
 from app.schemas.ocr import OCRResponse
 from app.services.ocr_backends import build_ocr_backend
@@ -48,9 +46,6 @@ class OCRService:
         )
 
         started_at = time.perf_counter()
-
-        if self.backend_name == "mock":
-            await asyncio.sleep(settings.ocr_mock_delay_seconds)
 
         backend_result = await self._backend.extract_text(
             file_bytes=file_bytes,

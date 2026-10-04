@@ -13,7 +13,7 @@ class QuestionStructurerTest(unittest.TestCase):
                 OCRTextBlock(text="A.选项一", confidence=0.95),
                 OCRTextBlock(text="D。以上都不正确", confidence=0.95),
             ],
-            engine="mock",
+            engine="fixture",
         )
 
         result = QuestionStructurer().structure(source_type="image", filename="q.png", ocr_result=ocr)
@@ -33,7 +33,7 @@ class QuestionStructurerTest(unittest.TestCase):
                 OCRTextBlock(text=".", confidence=0.82),
                 OCRTextBlock(text="D.7", confidence=0.94),
             ],
-            engine="mock",
+            engine="fixture",
         )
 
         result = QuestionStructurer().structure(source_type="image", filename="q.png", ocr_result=ocr)
@@ -56,7 +56,7 @@ class QuestionStructurerTest(unittest.TestCase):
                 OCRTextBlock(text="O C.时间是矢量", confidence=0.95),
                 OCRTextBlock(text="O D.质量是矢量", confidence=0.95),
             ],
-            engine="mock",
+            engine="fixture",
         )
 
         result = QuestionStructurer().structure(source_type="image", filename="q.png", ocr_result=ocr)
@@ -77,7 +77,7 @@ class QuestionStructurerTest(unittest.TestCase):
                 OCRTextBlock(text="C.二叉树", confidence=0.95),
                 OCRTextBlock(text="D.线索二叉树", confidence=0.95),
             ],
-            engine="mock",
+            engine="fixture",
         )
 
         result = QuestionStructurer().structure(
@@ -95,7 +95,7 @@ class QuestionStructurerTest(unittest.TestCase):
                 OCRTextBlock(text="单选题（分值3.0分，难度：易）", confidence=0.96),
                 OCRTextBlock(text="下列哪一种图不一定是树（）。", confidence=0.96),
             ],
-            engine="mock",
+            engine="fixture",
         )
 
         result = QuestionStructurer().structure(
@@ -105,7 +105,7 @@ class QuestionStructurerTest(unittest.TestCase):
         self.assertEqual(result.structured_question.stem, "下列哪一种图不一定是树（）。")
 
 
-class _MockRefineClient:
+class _FixtureRefineClient:
     def __init__(self, content: str) -> None:
         self.content = content
 
@@ -128,9 +128,9 @@ class QuestionStructureRefinerTest(unittest.IsolatedAsyncioTestCase):
             "叉子再拿左边的叉子",
             "D。以上都不正确",
         ]
-        ocr = OCRBackendResult(blocks=[OCRTextBlock(text=line, confidence=0.93) for line in raw_lines], engine="mock")
+        ocr = OCRBackendResult(blocks=[OCRTextBlock(text=line, confidence=0.93) for line in raw_lines], engine="fixture")
         rule_result = QuestionStructurer().structure(source_type="image", filename="philosopher.png", ocr_result=ocr)
-        client = _MockRefineClient(
+        client = _FixtureRefineClient(
             """
             {
               "stem": "解决\\"就餐哲学家问题\\"并避免死锁的一种方法是（）：",
@@ -160,7 +160,7 @@ class QuestionStructureRefinerTest(unittest.IsolatedAsyncioTestCase):
                 OCRTextBlock(text="OA.", confidence=0.91),
                 OCRTextBlock(text="1", confidence=0.91),
             ],
-            engine="mock",
+            engine="fixture",
         )
         rule_result = QuestionStructurer().structure(source_type="image", filename="q.png", ocr_result=ocr)
 
@@ -182,7 +182,7 @@ class QuestionStructureRefinerTest(unittest.IsolatedAsyncioTestCase):
             ".",
             "D.7",
         ]
-        ocr = OCRBackendResult(blocks=[OCRTextBlock(text=line, confidence=0.94) for line in raw_lines], engine="mock")
+        ocr = OCRBackendResult(blocks=[OCRTextBlock(text=line, confidence=0.94) for line in raw_lines], engine="fixture")
         rule_result = QuestionStructurer().structure(source_type="image", filename="lru.png", ocr_result=ocr)
 
         refined = await QuestionStructureRefiner(use_default_client=False).refine(source_type="image", filename="lru.png", result=rule_result)

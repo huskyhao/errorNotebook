@@ -1493,11 +1493,6 @@ func questionContentFingerprint(question *models.Question) string {
 	return fmt.Sprintf("sha256:%x", digest[:])
 }
 
-func buildFallbackReply(question *models.Question, message string) string {
-	stem := truncateRunes(question.Stem, 80)
-	return fmt.Sprintf("已收到你的追问：%s。当前 AI 服务暂时不可用，请稍后重试。题目《%s》的相关解析可在详情面板中查看。", strings.TrimSpace(message), stem)
-}
-
 // truncateRunes safely truncates a string to max runes without splitting multi-byte characters.
 func truncateRunes(s string, max int) string {
 	runes := []rune(s)

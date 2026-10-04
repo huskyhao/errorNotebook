@@ -108,7 +108,7 @@ class AnalysisService:
 
     @property
     def backend_name(self) -> str:
-        return "openai_compatible" if self._client else "mock"
+        return "openai_compatible" if self._client else "not_configured"
 
     @property
     def multimodal_backend_name(self) -> str:
@@ -149,8 +149,8 @@ class AnalysisService:
                 # A configured vision endpoint can be temporarily unavailable
                 # while the text endpoint is healthy. OCR already produced a
                 # structured question, so keep the import usable by falling
-                # back to text analysis instead of returning mock content or
-                # losing the question altogether.
+                # back to text analysis instead of losing the question
+                # altogether.
                 if self._client is None:
                     if isinstance(exc, OpenAICompatibleError):
                         raise
@@ -173,9 +173,12 @@ class AnalysisService:
         elif self._client:
             analysis, completion_tokens = await self._analyze_with_openai(payload)
         else:
-            await asyncio.sleep(settings.llm_mock_delay_seconds)
-            analysis = self._mock_analysis(payload)
-            completion_tokens = 0
+            raise OpenAICompatibleError(
+                "AI_CONFIG_MISSING",
+                "未配置文本解析模型：请设置 OPENAI_BASE_URL、OPENAI_API_KEY 和 OPENAI_MODEL。",
+                False,
+                503,
+            )
 
         llm_ms = int((time.perf_counter() - started_at) * 1000)
         analysis, warnings = self._validate_domain(analysis, payload)
@@ -471,54 +474,3 @@ class AnalysisService:
             raise OpenAICompatibleError(
                 "INVALID_OUTPUT", "multimodal response failed structure or answer completeness validation", True, 502
             ) from exc
-
-    @staticmethod
-    def _mock_analysis(payload: AnalysisRequest) -> AnalysisPayload:
-        question_type = payload.question.questionType
-        if question_type == "multiple_choice":
-            suggested = payload.question.suggestedAnswer or ",".join(item.key for item in payload.question.options[:2])
-            answer_format = "multiple_options"
-        elif question_type == "true_false":
-            suggested = payload.question.suggestedAnswer or "true"
-            answer_format = "boolean"
-        elif question_type == "fill_blank":
-            suggested = payload.question.suggestedAnswer or "待填写"
-            answer_format = "fill_blanks"
-        elif question_type in {"single_choice"}:
-            suggested = payload.question.suggestedAnswer or (payload.question.options[0].key if payload.question.options else "unknown")
-            answer_format = "single_option"
-        else:
-            suggested = payload.question.suggestedAnswer or "待人工核对的参考答案"
-            answer_format = "free_text"
-        return AnalysisPayload(
-            answer=suggested,
-            answerFormat=answer_format,
-            blankAnswers=[suggested] if question_type == "fill_blank" else [],
-            scoringPoints=["覆盖题目要求的关键条件"] if question_type not in {"single_choice", "multiple_choice", "true_false"} else [],
-            rubric=["答案与题干条件一致"] if question_type not in {"single_choice", "multiple_choice", "true_false"} else [],
-            summary="当前为 mock 解析结果。建议重点检查题干约束、选项差异以及并发/数据结构等核心知识点。",
-            knowledgePoints=["题干约束识别", "选项比较", "408 常见考点归纳"],
-            steps=[
-                "先定位题干中的限定条件和关键词。",
-                "逐项比较各选项是否满足题干约束。",
-                "结合 408 常见考点给出结论与复习建议。",
-            ],
-            optionAnalysis={
-                option.key: f"请结合题干重新核对选项 {option.key} 的条件是否成立。"
-                for option in payload.question.options
-            },
-            pitfalls=[
-                "把互斥和同步混为同一概念。",
-                "忽略题干里的前提条件或适用范围。",
-            ],
-            taxonomySuggestion=TaxonomySuggestion(
-                categoryName=(payload.context.get("categoryCandidates") or [None])[0],
-                tagNames=list(payload.context.get("tagCandidates") or [])[:2],
-                confidence=0.6 if payload.context.get("categoryCandidates") or payload.context.get("tagCandidates") else None,
-            ),
-            taxonomySuggestionReason=("AI 已自动完成分类和标签；用户可在题目详情中修改。" if payload.context.get("categoryCandidates") or payload.context.get("tagCandidates") else "没有可用的分类候选。"),
-            reviewAdvice=[
-                "优先整理同类题型的判断标准。",
-                "对 OCR 不清晰或带图题，先人工校准后再看解析。",
-            ],
-        )

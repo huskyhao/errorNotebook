@@ -55,19 +55,14 @@ class AgentActionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, "failed")
         self.assertEqual(response.error.code, "INVALID_OUTPUT")
 
-    async def test_four_actions_have_typed_mock_results(self):
+    async def test_no_provider_is_an_explicit_failure(self):
         dispatcher = AgentDispatcher(client=None)
-        cases = [
-            ("diagnose_mistake", {}, "mistakeReason"),
-            ("explain_alternative", {"focus": "集合关系"}, "explanation"),
-            ("hint", {"hintLevel": 2}, "hint"),
-            ("suggest_taxonomy", {}, "taxonomySuggestion"),
-        ]
-        for action, params, key in cases:
-            response = await dispatcher.run(AgentActionRequest(traceId=f"t-{action}", questionId=1, action=action, context=context(), params=params))
-            self.assertEqual(response.status, "completed")
-            self.assertIn(key, response.result.model_dump())
-            self.assertEqual(response.meta["source"], "mock")
+        dispatcher._client = None
+        response = await dispatcher.run(
+            AgentActionRequest(traceId="no-provider", questionId=1, action="hint", context=context(), params={"hintLevel": 2})
+        )
+        self.assertEqual(response.status, "failed")
+        self.assertEqual(response.error.code, "AI_CONFIG_MISSING")
 
     async def test_missing_answer_is_needs_input(self):
         response = await AgentDispatcher(client=None).run(
@@ -77,7 +72,11 @@ class AgentActionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("missing_user_answer", response.warnings)
 
     async def test_taxonomy_never_crosses_candidates(self):
-        response = await AgentDispatcher(client=None).run(
+        class FakeClient:
+            async def create_structured_completion(self, *, system_prompt, user_prompt):
+                return '{"taxonomySuggestion":{"categoryName":"不在候选中","tagNames":[],"confidence":0.8},"reason":"测试"}', 0
+
+        response = await AgentDispatcher(client=FakeClient()).run(
             AgentActionRequest(traceId="tax", questionId=1, action="suggest_taxonomy", context=context(categoryCandidates=[], tagCandidates=[]))
         )
         suggestion = response.result.taxonomySuggestion

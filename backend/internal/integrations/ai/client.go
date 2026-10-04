@@ -20,6 +20,20 @@ type Client struct {
 	httpClient *http.Client
 }
 
+// RemoteError is the safe error envelope emitted by ai-service. It retains
+// retryability so the job worker can fail configuration errors immediately
+// while transient provider errors remain retryable.
+type RemoteError struct {
+	StatusCode int
+	Code       string
+	Message    string
+	Retryable  bool
+}
+
+func (e *RemoteError) Error() string {
+	return fmt.Sprintf("ai service returned status %d: %s: %s", e.StatusCode, e.Code, e.Message)
+}
+
 type HealthResponse struct {
 	Status           string  `json:"status"`
 	OCRBackend       string  `json:"ocrBackend"`
@@ -445,7 +459,7 @@ func (c *Client) doJSON(req *http.Request, target any) error {
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("ai service returned status %d", resp.StatusCode)
+		return formatRemoteError(resp.StatusCode, respBytes)
 	}
 
 	if err := json.Unmarshal(respBytes, target); err != nil {
@@ -453,4 +467,35 @@ func (c *Client) doJSON(req *http.Request, target any) error {
 	}
 
 	return nil
+}
+
+// formatRemoteError retains the safe, typed details produced by the Python
+// service so that a failed OCR/AI job is actionable in the Go API and UI.
+// It deliberately ignores unknown upstream fields and never includes secrets.
+func formatRemoteError(statusCode int, body []byte) error {
+	var envelope struct {
+		Detail json.RawMessage `json:"detail"`
+	}
+	if err := json.Unmarshal(body, &envelope); err == nil && len(envelope.Detail) > 0 {
+		var detail struct {
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		}
+		if err := json.Unmarshal(envelope.Detail, &detail); err == nil {
+			if detail.Code != "" && detail.Message != "" {
+				return &RemoteError{
+					StatusCode: statusCode,
+					Code:       detail.Code,
+					Message:    detail.Message,
+					Retryable:  detail.Retryable,
+				}
+			}
+		}
+		var textDetail string
+		if err := json.Unmarshal(envelope.Detail, &textDetail); err == nil && textDetail != "" {
+			return fmt.Errorf("ai service returned status %d: %s", statusCode, textDetail)
+		}
+	}
+	return fmt.Errorf("ai service returned status %d", statusCode)
 }

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -291,7 +292,7 @@ func (s *QuestionService) failOrRetryJob(job *models.Job, err error) {
 	} else if job.JobType == "analyze" {
 		code = "ANALYZE_FAILED"
 	}
-	if job.Attempts < maxJobAttempts(job) {
+	if job.Attempts < maxJobAttempts(job) && shouldRetryJobError(err) {
 		next := time.Now().Add(retryDelay(job.Attempts))
 		job.Status = "queued"
 		job.NextRunAt = &next
@@ -315,6 +316,14 @@ func (s *QuestionService) failOrRetryJob(job *models.Job, err error) {
 	s.updateBatchItem(job.JobID, "failed", "failed", message)
 	s.updateBatchItemByQuestion(job.QuestionID, "failed", "failed", message)
 	log.Printf("[task-worker] terminal failure job=%s error=%s", job.JobID, message)
+}
+
+func shouldRetryJobError(err error) bool {
+	var remoteErr *ai.RemoteError
+	if errors.As(err, &remoteErr) {
+		return remoteErr.Retryable
+	}
+	return true
 }
 
 func (s *QuestionService) updateBatchItem(jobID, status, stage, message string) {

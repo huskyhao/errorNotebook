@@ -3,9 +3,11 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,7 +25,7 @@ func TestAgentActionContract(t *testing.T) {
 			t.Fatalf("request context was not carried: %+v", payload)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"traceId":"t-1","questionId":7,"action":"diagnose_mistake","status":"completed","result":{"mistakeReason":"条件遗漏","reasonType":"条件遗漏","evidence":["userAnswer:B"],"weaknessTags":["集合"],"reviewAdvice":["重做"],"uncertainties":[]},"warnings":[],"meta":{"source":"mock"}}`))
+		_, _ = w.Write([]byte(`{"traceId":"t-1","questionId":7,"action":"diagnose_mistake","status":"completed","result":{"mistakeReason":"条件遗漏","reasonType":"条件遗漏","evidence":["userAnswer:B"],"weaknessTags":["集合"],"reviewAdvice":["重做"],"uncertainties":[]},"warnings":[],"meta":{"source":"real"}}`))
 	}))
 	defer server.Close()
 
@@ -57,6 +59,28 @@ func TestHealthDoesNotExposeProviderSecret(t *testing.T) {
 	}
 	if !status.LLMConfigured || status.LLMModel == nil || *status.LLMModel != "text-model" {
 		t.Fatalf("unexpected status: %+v", status)
+	}
+}
+
+func TestRemoteErrorKeepsProviderCodeAndMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"detail":{"code":"OCR_PROVIDER_UNAVAILABLE","message":"未发现可用的真实 OCR","retryable":false}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, 2*time.Second)
+	_, err := client.Health(context.Background())
+	if err == nil {
+		t.Fatal("Health() returned nil error, want provider failure")
+	}
+	if !strings.Contains(err.Error(), "OCR_PROVIDER_UNAVAILABLE") || !strings.Contains(err.Error(), "未发现可用的真实 OCR") {
+		t.Fatalf("Health() error = %q, want provider code and message", err)
+	}
+	var remoteErr *RemoteError
+	if !errors.As(err, &remoteErr) || remoteErr.Retryable {
+		t.Fatalf("Health() error = %#v, want non-retryable RemoteError", err)
 	}
 }
 

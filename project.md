@@ -960,119 +960,27 @@ ai-service/
 
 * 健康检查
 * 接收图片文件
-* 模拟 OCR 耗时
-* 模拟 LLM 解析
+* 调用实际 OCR/LLM service
+* 未配置或调用失败时返回标准错误
 * 返回标准 JSON 结构
 
 ```python
 from __future__ import annotations
 
-import asyncio
 import uuid
-from typing import Literal
 
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel, Field
-
-
-class OptionItem(BaseModel):
-    key: str
-    content: str
-
-
-class StructuredQuestion(BaseModel):
-    stem: str
-    questionType: Literal[
-        "single_choice", "multiple_choice", "true_false", "fill_blank",
-        "subjective", "short_answer", "essay", "calculation"
-    ]
-    options: list[OptionItem] = Field(default_factory=list)
-    assets: list[dict] = Field(default_factory=list)
-    suggestedAnswer: str | None = None
-
-
-class OCRResponse(BaseModel):
-    traceId: str
-    questionId: int
-    status: Literal["completed"]
-    rawText: str
-    structuredQuestion: StructuredQuestion
-    warnings: list[str] = Field(default_factory=list)
-    cost: dict[str, int]
-
-
-class AnalysisRequest(BaseModel):
-    questionId: int
-    traceId: str
-    question: StructuredQuestion
-    userAnswer: str | None = None
-    context: dict = Field(default_factory=dict)
-
-
-class AnalysisPayload(BaseModel):
-    answer: str
-    summary: str
-    knowledgePoints: list[str]
-    steps: list[str]
-    optionAnalysis: dict[str, str]
-    pitfalls: list[str]
-    reviewAdvice: list[str]
-
-
-class AnalysisResponse(BaseModel):
-    traceId: str
-    questionId: int
-    status: Literal["completed"]
-    analysis: AnalysisPayload
-    cost: dict[str, int]
-
-
-async def simulate_ocr(filename: str) -> tuple[str, StructuredQuestion]:
-    await asyncio.sleep(2)
-    raw_text = f"识别自文件 {filename}：下列关于系统调用的说法，正确的是？ A.... B.... C.... D...."
-    structured = StructuredQuestion(
-        stem="下列关于系统调用的说法，正确的是：",
-        questionType="single_choice",
-        options=[
-            OptionItem(key="A", content="系统调用不会进入内核态"),
-            OptionItem(key="B", content="系统调用与普通函数调用完全一致"),
-            OptionItem(key="C", content="系统调用不会引发上下文切换"),
-            OptionItem(key="D", content="系统调用通常需要从用户态切换到内核态"),
-        ],
-        suggestedAnswer="D",
-    )
-    return raw_text, structured
-
-
-async def simulate_analysis(question: StructuredQuestion, user_answer: str | None) -> AnalysisPayload:
-    await asyncio.sleep(2)
-    return AnalysisPayload(
-        answer="D",
-        summary="本题考查系统调用的执行机制和特权级切换。",
-        knowledgePoints=["系统调用", "用户态与内核态", "中断入口"],
-        steps=[
-            "先判断系统调用是否需要陷入内核。",
-            "再判断执行期间是否涉及现场保护。",
-            "比较四个选项，只有 D 正确。",
-        ],
-        optionAnalysis={
-            "A": "错误，系统调用通常要进入内核态。",
-            "B": "错误，系统调用涉及特权切换，不等同于普通函数调用。",
-            "C": "错误，系统调用过程通常伴随执行上下文切换。",
-            "D": "正确，符合系统调用的基本执行过程。",
-        },
-        pitfalls=[
-            "把系统调用误认为普通函数调用。",
-            "忽略用户态和内核态的边界。",
-        ],
-        reviewAdvice=[
-            "复习系统调用、中断、异常三者之间的关系。",
-            "结合操作系统进程切换流程再看一遍。",
-        ],
-    )
+from app.schemas.analysis import AnalysisRequest, AnalysisResponse
+from app.schemas.ocr import OCRResponse
+from app.services.ai_errors import AIServiceError
+from app.services.analysis_service import AnalysisService
+from app.services.ocr_service import OCRService
+from app.services.openai_client import OpenAICompatibleError
 
 
 router = APIRouter(prefix="/internal/v1")
+ocr_service = OCRService()
+analysis_service = AnalysisService()
 
 
 @router.get("/health")
@@ -1090,28 +998,31 @@ async def parse_ocr(
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="only image upload is supported in mvp")
 
-    raw_text, structured = await simulate_ocr(file.filename)
-    return OCRResponse(
-        traceId=trace_id,
-        questionId=question_id,
-        status="completed",
-        rawText=raw_text,
-        structuredQuestion=structured,
-        warnings=[],
-        cost={"ocrMs": 2000, "parserMs": 300},
-    )
+    try:
+        return await ocr_service.parse_document(
+            question_id=question_id,
+            filename=file.filename or "unknown",
+            source_type=source_type,
+            trace_id=trace_id,
+            media_type=file.content_type,
+            file_bytes=await file.read(),
+        )
+    except AIServiceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message, "retryable": exc.retryable, "traceId": trace_id},
+        ) from exc
 
 
 @router.post("/analyze/question", response_model=AnalysisResponse)
 async def analyze_question(payload: AnalysisRequest) -> AnalysisResponse:
-    analysis = await simulate_analysis(payload.question, payload.userAnswer)
-    return AnalysisResponse(
-        traceId=payload.traceId,
-        questionId=payload.questionId,
-        status="completed",
-        analysis=analysis,
-        cost={"llmMs": 2000},
-    )
+    try:
+        return await analysis_service.analyze_question(payload)
+    except OpenAICompatibleError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message, "retryable": exc.retryable, "traceId": payload.traceId},
+        ) from exc
 
 
 app = FastAPI(title="ErroNotebook AI Service", version="0.1.0")
@@ -1347,7 +1258,7 @@ func (c *Client) ParseQuestionImage(
 
 当前 P0 已将单题 Agent 收敛为四类显式动作：`diagnose_mistake`、`explain_alternative`、`hint`、`suggest_taxonomy`。Python 只接收 Go 构建的 `QuestionContext`，不凭题目 ID 查询业务库；Go 负责数据归属、版本指纹、保存和最终分类标签生效。
 
-动作接口统一返回 `completed`、`needs_input`、`needs_review`、`failed`，错误包含 `code`、`message`、`retryable`、`traceId`。真实 provider 与 mock 必须显式标记，调用预算默认最多 3 次且最多 1 次结构修复。错因诊断只有在存在作答和证据时才能覆盖学习状态，AI 不直接改变掌握度和练习统计。
+动作接口统一返回 `completed`、`needs_input`、`needs_review`、`failed`，错误包含 `code`、`message`、`retryable`、`traceId`。完成结果必须来自已配置的真实 provider；未配置模型或 provider 不可用时只返回失败，不允许合成题解、答案或追问。调用预算默认最多 3 次且最多 1 次结构修复。错因诊断只有在存在作答和证据时才能覆盖学习状态，AI 不直接改变掌握度和练习统计。
 
 P0 的 Go 对外接入包括中栏动作代理和分类建议确认应用；Python 正式解析接口使用 multipart 的 `payload`/`file` 契约。图片追问、相似题生成和主观题辅助批改继续作为 P1，不进入当前交付承诺。
 
@@ -1361,6 +1272,6 @@ Question 是业务组织中心。QuestionAsset、Analysis、Job、ChatMessage、
 
 图片导入接口立即返回 `jobId`、`questionId` 和 `queued` 占位状态。Go worker 维护 `queued`、`processing`、`completed`、`needs_review`、`failed`，并通过 `processingStage` 区分 OCR 与 AI 分析；前端使用可取消、按任务去重、1.2 秒起步并带网络退避的轮询，最长等待 5 分钟。OCR 完成即刷新题干/题型/选项，AI 完成即刷新解析、taxonomy 建议和对话；解析未生成时显示“解析中”。切题、重复上传和卸载组件会取消旧轮询。旧数据库 `pending` Job 仍兼容接管。
 
-图片分析优先使用 Go 转发的原图调用视觉 provider；视觉 provider 暂时不可达时，Python 在文本 provider 可用的前提下基于 OCR 结果降级解析并标记 `multimodal_fallback_to_ocr`，两者都不可用则明确失败并由 Go 重试，禁止把 mock 摘要伪装成真实结果。
+图片分析优先使用 Go 转发的原图调用视觉 provider；视觉 provider 暂时不可达时，Python 在文本 provider 可用的前提下基于 OCR 结果降级解析并标记 `multimodal_fallback_to_ocr`，两者都不可用则明确失败并由 Go 重试，禁止合成任何示例题面、答案或摘要充当成功结果。
 
 本轮不引入账号体系、用户迁移、UserSkillProfile、向量库、知识图谱或 LangGraph。

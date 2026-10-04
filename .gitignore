@@ -80,6 +80,7 @@ __pycache__/
 *.pyd
 
 # Uploaded / generated assets
+/case/
 uploads/
 storage/
 **/uploads/

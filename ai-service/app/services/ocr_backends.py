@@ -29,27 +29,6 @@ class OCRBackend(Protocol):
         ...
 
 
-class MockOCRBackend:
-    async def extract_text(self, *, file_bytes: bytes, filename: str, media_type: str) -> OCRBackendResult:
-        del file_bytes, media_type
-        sample = (
-            f"题目来源: {filename}\n"
-            "以下关于进程同步与互斥的说法，正确的是：\n"
-            "A. 互斥和同步描述的是同一种约束\n"
-            "B. 同步不需要考虑执行先后关系\n"
-            "C. 互斥强调共享资源访问顺序\n"
-            "D. 同步强调多个并发实体之间的协作关系"
-        )
-        return OCRBackendResult(
-            blocks=[
-                OCRTextBlock(text=line, confidence=0.94)
-                for line in sample.splitlines()
-                if line.strip()
-            ],
-            engine="mock",
-        )
-
-
 class VisionOCRBackend:
     def __init__(self, client: MultimodalClient) -> None:
         self._client = client
@@ -76,11 +55,15 @@ class VisionOCRBackend:
 
 
 class UnavailableOCRBackend:
+    def __init__(self, code: str = "OCR_PROVIDER_UNAVAILABLE", message: str | None = None) -> None:
+        self._code = code
+        self._message = message or "未发现可用的真实 OCR：请配置 VISION_*，或安装 PaddleOCR 并设置 OCR_BACKEND=auto。"
+
     async def extract_text(self, *, file_bytes: bytes, filename: str, media_type: str) -> OCRBackendResult:
         del file_bytes, filename, media_type
         raise AIServiceError(
-            "OCR_PROVIDER_UNAVAILABLE",
-            "no real OCR provider is available; configure VISION_* or install PaddleOCR",
+            self._code,
+            self._message,
             False,
             503,
         )
@@ -135,7 +118,10 @@ class PaddleOCRBackend:
 def build_ocr_backend() -> OCRBackend:
     requested = settings.ocr_backend.lower()
     if requested == "mock":
-        return MockOCRBackend()
+        return UnavailableOCRBackend(
+            "OCR_BACKEND_UNSUPPORTED",
+            "OCR_BACKEND=mock 已移除；请配置 VISION_*，或安装 PaddleOCR 后设置 OCR_BACKEND=auto。",
+        )
 
     if requested in {"auto", "vision"}:
         client = build_multimodal_client()
@@ -152,7 +138,10 @@ def build_ocr_backend() -> OCRBackend:
             return UnavailableOCRBackend()
 
     logger.warning("unsupported OCR_BACKEND=%s", requested)
-    return UnavailableOCRBackend()
+    return UnavailableOCRBackend(
+        "OCR_BACKEND_INVALID",
+        "OCR_BACKEND 配置无效；可使用 auto、vision 或 paddleocr。",
+    )
 
 
 def _clean_vision_text(content: str) -> str:

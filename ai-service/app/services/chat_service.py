@@ -54,10 +54,12 @@ class ChatService:
         start_ms = int(time.time() * 1000)
         if request.imageAttachments:
             if self._vision_client is None:
-                if settings.llm_backend != "mock":
-                    raise OpenAICompatibleError("VISION_PROVIDER_UNAVAILABLE", "visual provider is not configured", False, 503)
-                reply = self._build_mock_reply(request) + f" 已收到 {len(request.imageAttachments)} 张图片；当前未配置视觉 provider，建议人工复核图片内容。"
-                cost = {}
+                raise OpenAICompatibleError(
+                    "VISION_CONFIG_MISSING",
+                    "未配置图片问答模型：请设置 VISION_BASE_URL、VISION_API_KEY 和 VISION_MODEL。",
+                    False,
+                    503,
+                )
             else:
                 reply, tokens = await asyncio.wait_for(
                     self._vision_client.create_chat_completion_with_images(
@@ -69,11 +71,12 @@ class ChatService:
                 )
                 cost = {"completionTokens": tokens}
         elif self._client is None:
-            if settings.llm_backend != "mock":
-                raise OpenAICompatibleError("AI_CONFIG_MISSING", "real AI provider is not configured", False, 503)
-            await asyncio.sleep(settings.llm_mock_delay_seconds)
-            reply = self._build_mock_reply(request)
-            cost = {}
+            raise OpenAICompatibleError(
+                "AI_CONFIG_MISSING",
+                "未配置文本问答模型：请设置 OPENAI_BASE_URL、OPENAI_API_KEY 和 OPENAI_MODEL。",
+                False,
+                503,
+            )
         else:
             try:
                 reply, tokens = await self._client.create_chat_completion(messages=messages)
@@ -91,7 +94,7 @@ class ChatService:
                 history_len=len(request.history),
                 reply_len=len(reply),
                 chat_ms=elapsed_ms,
-                provider=self._client.model if self._client else "mock",
+                provider=self._client.model if self._client else self._vision_client.model,
                 **cost,
             )
         )
@@ -102,27 +105,6 @@ class ChatService:
             status="completed",
             reply=reply,
             cost=cost,
-        )
-
-    def _build_mock_reply(self, request: ChatRequest) -> str:
-        question = request.question
-        answer = None
-        summary = None
-        knowledge_points: list[str] = []
-        if request.analysis is not None:
-            answer = request.analysis.answer
-            summary = request.analysis.summary
-            knowledge_points = request.analysis.knowledgePoints
-        if not answer:
-            answer = question.suggestedAnswer or "暂未确定"
-
-        focus = "、".join(knowledge_points[:3]) if knowledge_points else "题干条件与选项差异"
-        summary_text = summary or "先定位题干中的限定条件，再逐项核对选项。"
-        history_hint = f"这是当前题目的第 {len(request.history) + 1} 轮追问。"
-        return (
-            f"围绕这道题，{history_hint}关键关注点是：{focus}。"
-            f"参考答案为 {answer}。{summary_text}"
-            f"你问的是“{request.message}”，建议先复述题干条件，再说明对应选项为什么成立或不成立。"
         )
 
     def _build_system_prompt(self, request: ChatRequest) -> str:

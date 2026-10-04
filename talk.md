@@ -1,3 +1,59 @@
+# 2026-10-05 去除伪成功 Mock 与 case 图片验收准备
+
+## 本轮已完成
+
+- 根目录 `case/` 已加入 `.gitignore`，本地题图不会提交到仓库。
+- 删除生产路径中的 mock OCR、mock 解析、mock 追问和 mock Agent 动作；`OCR_BACKEND=mock` 现在明确返回 `OCR_BACKEND_UNSUPPORTED`，不再生成固定题面。
+- 默认配置改为真实 provider 模式：OCR 使用 `auto`（视觉模型优先，其次 PaddleOCR），文本能力使用 `openai_compatible`。缺少配置或 provider 不可达时，分别返回 `OCR_PROVIDER_UNAVAILABLE`、`AI_CONFIG_MISSING`、`VISION_CONFIG_MISSING` 等可追踪错误。
+- Go 调用 Python 时会保留安全的错误码、错误说明和可重试标记，使异步 Job、批量导入状态和前端重试提示不再只有笼统的 HTTP 状态；模型缺失等不可重试错误会立即进入失败状态。
+- 新增 `ai-service/scripts/validate_case_images.py`：使用实际本地图片走 OCR→结构化→解析，仅打印状态、题型、选项数、告警、耗时和截断摘要；支持 `--skip-analysis`。
+- 已用 `case/` 下全部 21 张真实图片执行 `--verify-unconfigured` 离线检查：全部返回 `OCR_PROVIDER_UNAVAILABLE`，退出码为 0，没有生成题面或答案；这验证了无 provider 时的失败边界，但不替代真实模型成功验收。
+
+## 验证结果与待完成项
+
+- Python 单元测试 `37/37` 通过，Go `go test ./...` 通过；测试中的 fake provider 仅用于隔离契约测试，不会作为运行时回退。
+- 已尝试以 `case/MCQ/1.jpg` 和 `case/Subjective/20.png` 做真实调用；受安全边界限制，尚未获得把本地题图发送至已配置外部 OCR/AI provider 的明确授权，因此没有将失败当作功能验收成功。
+- 在获得针对该数据外发的授权后，执行：`cd ai-service; python scripts/validate_case_images.py ..\case\MCQ\1.jpg ..\case\Subjective\20.png`，记录真实结果与失败码，不把离线测试结论代替真实模型质量。
+
+---
+
+# 2026-09-20 下一步推进建议：从“能跑”收口到“真实验收”
+
+## 当前状态判断
+
+- 项目已从“早期规划”推进到“单实例 MVP 已实现并完成部署”，与 `AGENTS.md` / `CLAUDE.md` 里“早期规划阶段、重点不在代码”的旧口径严重不符，文档需立即校正。
+- 三端代码齐全：Go + Gin + MySQL 业务后端、Python + FastAPI AI 服务、React + TS 前端；核心闭环（导入 → OCR → 作答 → 解析 → 追问 → 错因/学习状态 → 推荐练习 → 统计/归档）均已实现。
+- 部署已收口：Docker Compose + 健康检查 + named volume + NPM 反代，2C2G 服务器已上线，真实视觉 OCR 已替换静默 mock 降级。
+- Git 工作区干净，最新提交 `ad2ea60 fix: use real vision provider for OCR`。
+
+## 真正未完成的缺口（按优先级）
+
+1. **评测 runner 仍是 smoke，不是逐例执行。** `ai-service/evals/run_p0_eval.py` 只对 4 个动作跑同一个硬编码样例题“样例题”，输出 `qualityClaims: "none"`；`p0_cases.json`(20) 与 `p1_cases.json`(24) 只是被计数，未逐条构造上下文并校验 expected/forbidden。
+2. **没有一份真实模型质量报告。** 所有测试均为 mock，历史记录多次写“本轮没有调用真实付费 Provider”。真实 408 金标验收（题干恢复、答案/解析一致性、错因证据、提示泄露率、taxonomy 命中）完全空白。
+3. **没有 E2E / 集成测试 / CI。** 前端仅 4 个组件测试，Go 仅 5 个 `_test.go`（多为单测），无 Playwright 闭环，无 `.github/workflows`。
+4. **`AGENTS.md` / `CLAUDE.md` 已过时。** 仍写“早期规划阶段”“当前重点不在已有代码”“用户/鉴权职责”，与单实例单租户现实冲突，会误导后续 agent。
+5. **待确认项：** 主观题人工确认评分后是否已进入明确终态（不再显示“待批改/ungraded”）。2026-09-14 修的是 answer 内容（varchar→text），需回归确认评分状态语义。
+
+## 推荐下一步（先验证质量，再谈扩展）
+
+### P0（无真实 Key 即可完成，先做）
+1. 把 `run_p0_eval.py` / `run_p1_eval.py` 改成逐例执行：每例构造真实 `QuestionContext`，调用对应 action，校验 expected/forbidden，输出逐例通过/失败、聚合指标、provider/model、耗时；mock 与真实分开报告。
+2. 校正 `AGENTS.md`、`CLAUDE.md` 口径为“MVP 已实现，修改前先跑基线测试并保护数据/迁移兼容”，删除“早期规划阶段”和用户/鉴权残留。
+
+### P1（有限预算）
+3. 建立 10～20 道获授权 408 金标样例（覆盖四科、选择题/计算题/残缺 OCR/含图题/主观题），跑真实 OCR/LLM，产出第一份可复现质量报告，明确区分真实、mock、未验证。
+4. 增加 GitHub Actions：固定执行 Python 测试、Go test/vet、前端测试/构建、离线评测，先锁住回归。
+
+### P2
+5. 补最小 Playwright E2E（图片导入→轮询→OCR 待校准→解析完成→切题不串数据→追问→失败重试→练习提交→主观题确认→归档筛选），并补 Go 测试库上的事务/集成测试。
+6. 回归确认主观题评分确认后的终态语义，必要时修复。
+
+## 暂不建议做
+
+- 不新增功能、不拆更多微服务、不引入 LangGraph/向量库/知识图谱；先用真实验收暴露现有提示词与评分质量瓶颈，再决定迭代方向。
+
+---
+
 # 2026-09-18 真实视觉 OCR 替换静默 Mock 降级
 
 ## 问题与根因

@@ -53,7 +53,7 @@ ErroNotebook/
 
 ## Docker 一键启动（推荐）
 
-Docker 模式会同时启动 React 前端、Go 后端、Python AI 服务和 MySQL。默认启用 mock OCR / LLM，不需要 API Key 就能跑通完整服务链路。
+Docker 模式会同时启动 React 前端、Go 后端、Python AI 服务和 MySQL。AI 服务默认不生成演示 OCR、解析或聊天内容：没有配置真实 OCR/LLM 时，导入任务会明确失败并返回可操作的配置提示。
 
 ### 1. 准备 Docker Desktop
 
@@ -72,7 +72,7 @@ docker compose version
 Copy-Item .env.example .env
 ```
 
-本地体验可直接使用模板默认值。`.env` 已被 Git 忽略，不会上传到 GitHub。请至少在对外部署前修改 `MYSQL_ROOT_PASSWORD`。
+`.env` 已被 Git 忽略，不会上传到 GitHub。请填写文本模型的 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`；图片 OCR 可配置 `VISION_*`，或在容器/主机中安装 PaddleOCR。请至少在对外部署前修改 `MYSQL_ROOT_PASSWORD`。
 
 ### 3. 构建并启动完整项目
 
@@ -107,7 +107,7 @@ MySQL 数据保存在 `mysql-data` volume，上传图片保存在 `uploaded-file
 docker compose up -d --build
 ```
 
-如需使用真实模型，在根目录 `.env` 中配置 `LLM_BACKEND=openai_compatible`、`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`，以及 `VISION_*` 配置。需要视觉模型直接识别题目图片时设置 `OCR_BACKEND=vision`；`auto` 会优先选择已配置的视觉模型，其次尝试本机 PaddleOCR。只有显式设置 `OCR_BACKEND=mock` 才会生成演示题面。配置后重新启动，密钥不要写入 Compose 文件或提交到 Git。
+在根目录 `.env` 中配置 `LLM_BACKEND=openai_compatible`、`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`，以及可选的 `VISION_*`。图片 OCR 使用视觉模型时设为 `OCR_BACKEND=vision`；`auto` 会优先选择已配置的视觉模型，其次尝试本机 PaddleOCR。若两者都不可用，任务会以 `OCR_PROVIDER_UNAVAILABLE` 失败；`OCR_BACKEND=mock` 已移除。配置后重新启动，密钥不要写入 Compose 文件或提交到 Git。
 
 若本机的 `3000`、`8080` 或 `8001` 已被占用，可在 `.env` 中修改对应的 `FRONTEND_PORT`、`BACKEND_PORT` 或 `AI_SERVICE_PORT`。容器内 MySQL 不暴露宿主机端口，因此不会与你电脑上已有的 MySQL 冲突。
 
@@ -154,7 +154,7 @@ cd ai-service
 Copy-Item .env.example .env
 ```
 
-默认配置可使用 mock OCR / mock LLM 跑通链路。如需接入真实模型，配置：
+AI 服务不会伪造成功结果。配置真实模型后才能执行解析与追问：
 
 ```text
 OPENAI_BASE_URL=
@@ -165,7 +165,7 @@ VISION_API_KEY=
 VISION_MODEL=
 ```
 
-只想先验证 AI 服务时，保持 `LLM_BACKEND=mock`；`OCR_BACKEND=auto` 在未安装 PaddleOCR 或初始化失败时会回落到 mock。真实模型只应通过本地 `.env` 配置，不能把值写入源码或文档。
+`OCR_BACKEND=auto` 会尝试视觉模型和本机 PaddleOCR；两者都不可用会返回 `OCR_PROVIDER_UNAVAILABLE`。文本模型未配置时返回 `AI_CONFIG_MISSING`，图片追问模型未配置时返回 `VISION_CONFIG_MISSING`。真实模型只应通过本地 `.env` 配置，不能把值写入源码或文档。
 
 配置 Go 后端：
 
@@ -258,7 +258,7 @@ npm test
 
 - 当前为单实例本地系统，不包含注册、登录、账号、Cookie session 或多用户隔离。
 - PDF 导入、试卷拆题、批次校对和整卷作答不属于当前 MVP 主线。
-- 部分 AI 能力可通过 mock 跑通，真实 OCR/LLM 效果取决于本地环境变量和模型服务配置。
+- AI 能力不再提供 mock 成功回退；真实 OCR/LLM 的可用性取决于本地环境变量、模型服务和 PaddleOCR 安装状态，失败会保留任务错误以便重试或人工校准。
 - 客观题支持基础自动判分，主观题、简答题、论述题和计算题需要人工批改或后续 AI 扩展。
 - 前端必须继续通过 Go 后端访问业务能力，不直接调用 Python AI 服务。
 - 图片上传已与 OCR/解析解耦：图片先写入持久化对象存储，再由数据库任务 worker 后台排队处理；默认使用本地对象存储适配器。

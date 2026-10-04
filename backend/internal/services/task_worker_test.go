@@ -1,6 +1,20 @@
 package services
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+
+	"erro-notebook/backend/internal/integrations/ai"
+)
+
+func TestShouldRetryJobErrorRespectsAIProviderRetryability(t *testing.T) {
+	if shouldRetryJobError(fmt.Errorf("wrap: %w", &ai.RemoteError{Code: "AI_CONFIG_MISSING", Retryable: false})) {
+		t.Fatal("non-retryable AI configuration error should not be retried")
+	}
+	if !shouldRetryJobError(&ai.RemoteError{Code: "PROVIDER_TIMEOUT", Retryable: true}) {
+		t.Fatal("retryable AI provider error should be retried")
+	}
+}
 
 func TestIsPlaceholderAnalysisAnswer(t *testing.T) {
 	tests := []struct {

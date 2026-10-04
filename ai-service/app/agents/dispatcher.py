@@ -23,7 +23,6 @@ from app.schemas.agent import (
     SimilarQuestionResult,
     SuggestTaxonomyResult,
 )
-from app.schemas.analysis import TaxonomySuggestion
 from app.services.ai_errors import AIServiceError, classify_provider_error
 from app.services.openai_client import OpenAICompatibleError, build_openai_client
 from app.services.question_type_prompts import question_type_guidance
@@ -92,9 +91,12 @@ class AgentDispatcher:
 
     async def _dispatch(self, request: AgentActionRequest) -> tuple[BaseModel, int, str]:
         if self._client is None:
-            if settings.llm_backend != "mock":
-                raise AIServiceError("AI_CONFIG_MISSING", "real AI provider is not configured", False, 503)
-            return self._mock(request), 0, "mock"
+            raise AIServiceError(
+                "AI_CONFIG_MISSING",
+                "未配置 Agent 模型：请设置 OPENAI_BASE_URL、OPENAI_API_KEY 和 OPENAI_MODEL。",
+                False,
+                503,
+            )
 
         model_type, schema = self._schema_for(request.action)
         system_prompt = self._system_prompt(request.action, schema, request.context.question.questionType)
@@ -317,73 +319,10 @@ class AgentDispatcher:
         return bool(candidate.strip() and normalize(candidate) == normalize(source))
 
     @staticmethod
-    def _mock(request: AgentActionRequest) -> BaseModel:
-        context = request.context
-        if request.action == "diagnose_mistake":
-            answer = context.latestAnswer or ""
-            reference = context.referenceAnswer
-            reason_type = "证据不足"
-            if reference and answer.strip() != reference.strip():
-                reason_type = "条件遗漏" if context.question.warnings else "概念混淆"
-            return DiagnoseMistakeResult(
-                mistakeReason="当前作答与参考答案不一致，需结合题干条件逐项复盘。" if reference and answer.strip() != reference.strip() else "暂缺足够证据确认具体错因。",
-                reasonType=reason_type,
-                evidence=[f"userAnswer:{answer}"] + ([f"referenceAnswer:{reference}"] if reference else []),
-                weaknessTags=[item for item in context.analysis.knowledgePoints[:3]] if context.analysis else [],
-                reviewAdvice=["重新标出题干限定条件，再核对每一步的依据。"],
-                uncertainties=[] if reference else ["缺少已核实的参考答案或解析。"],
-            )
-        if request.action == "explain_alternative":
-            focus = AgentDispatcher._param(request, "focus", "concept", "step") or "关键步骤"
-            return ExplainAlternativeResult(explanation=f"换一种方式看“{focus}”：先把题干条件拆开，再检查它如何影响结论。", focusPoints=[focus, "题干限定条件"], checkQuestion="你能指出这一步使用了哪个题干条件吗？")
-        if request.action == "hint":
-            level = int(request.params.get("hintLevel", 1))
-            hints = {1: "先找出题干要求判断的对象和核心限定条件。", 2: "把限定条件逐项代入，并排除不满足条件的选项。", 3: "完成关键计算或逐项验证后，再与参考答案核对。"}
-            return HintResult(hintLevel=level, hint=hints[level], nextQuestion="题干中哪个条件最能缩小答案范围？", revealsAnswer=False)
-        if request.action == "suggest_taxonomy":
-            category = request.context.categoryCandidates[0] if request.context.categoryCandidates else None
-            tags = request.context.tagCandidates[:2]
-            return SuggestTaxonomyResult(
-                taxonomySuggestion=TaxonomySuggestion(categoryName=category, tagNames=tags, confidence=0.6 if category or tags else None),
-                reason="mock 仅从 Go 提供的候选中生成建议，仍需用户确认。" if category or tags else "没有可用的候选分类或标签。",
-            )
-        if request.action == "generate_similar_question":
-            params = SimilarQuestionParams.model_validate(request.params)
-            q = context.question
-            qtype = params.questionType or q.questionType
-            options = [item.model_copy() for item in q.options]
-            if options:
-                options[0].content = options[0].content + "（变式）"
-            return SimilarQuestionResult(
-                proposalId=str(request.params.get("proposalId") or f"proposal_{request.questionId}_{request.context.contentFingerprint[-12:]}"),
-                sourceQuestionId=request.questionId, sourceFingerprint=context.contentFingerprint or params.sourceFingerprint or "unknown",
-                stem=f"变式题：{q.stem}", questionType=qtype, options=options,
-                answer=q.suggestedAnswer or (options[0].key if options else ""),
-                analysis="先识别题干条件，再使用与原题不同的路径验证结论。",
-                knowledgePoints=params.allowedKnowledgePoints or ["题干条件识别"],
-                variationStrategy="改变情境并保留核心知识点，避免机械复制。",
-                warnings=["mock_result_requires_review"], qualityStatus="needs_review",
-            )
-        params = GradeSubjectiveParams.model_validate(request.params)
-        score = params.maxScore * 0.6
-        criterion_names = params.rubric or params.scoringPoints or ["论证完整性"]
-        each_max = params.maxScore / len(criterion_names)
-        criteria = [
-            {"name": name, "maxScore": each_max, "score": each_max * 0.6, "evidence": ["userAnswer:provided"]}
-            for name in criterion_names
-        ]
-        return GradeSubjectiveResult(
-            suggestedScore=score, maxScore=params.maxScore, criteriaResults=criteria,
-            strengths=["已提交作答内容"], missingPoints=["需要人工核对关键评分点"],
-            feedback="这是可供人工确认的评分建议，不是最终成绩。", evidence=["userAnswer:provided"],
-            uncertainties=["mock 评分未经过真实教师复核"], confidence=0.4, requiresHumanReview=True,
-        )
-
-    @staticmethod
     def _meta(request: AgentActionRequest, started: float, *, attempts: int, source: str) -> dict[str, Any]:
         return {
-            "provider": "mock" if source == "mock" else (settings.openai_base_url or "openai_compatible"),
-            "model": None if source == "mock" else settings.openai_model,
+            "provider": settings.openai_base_url or "openai_compatible",
+            "model": settings.openai_model or None,
             "promptVersion": "agent-p1-v1",
             "durationMs": int((time.perf_counter() - started) * 1000),
             "attempts": attempts,

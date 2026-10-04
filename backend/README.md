@@ -187,6 +187,6 @@ The backend does not create users, accounts, login state, cookies or browser ses
 - Uploaded images use the durable local object-storage adapter by default; an S3/MinIO adapter can be added behind the same interface
 - OCR and analysis run through database-backed workers with automatic retry and lease recovery; a distributed queue is not used yet
 - No account, registration, login, OAuth or cross-device identity flow; deploy a separate instance when data isolation is required
-- Chat messages are persisted per question and forwarded to the Python AI service; an explicit fallback reply is returned when the AI service is unavailable
+- Chat messages are persisted per question and forwarded to the Python AI service; when the AI service is unavailable, the request fails with an actionable error and no assistant reply is fabricated
 - PDF import and paper-splitting APIs are intentionally excluded from the current MVP
 - The local object-storage adapter is scoped by `questions/{questionId}`; S3/MinIO remains a future adapter
