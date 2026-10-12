@@ -704,7 +704,10 @@ button {
 }
 
 .question-card-header {
+  height: 22px;
   margin-bottom: 12px;
+  overflow: hidden;
+  justify-content: flex-start;
 }
 
 .question-card-header.is-flags-only {
@@ -720,8 +723,22 @@ button {
 
 .tag-group {
   display: flex;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
   gap: 6px;
+  overflow: hidden;
+}
+
+.question-card-header > .tag,
+.question-card-favorite-mark {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.tag-group .tag {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .tag {

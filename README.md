@@ -4,6 +4,10 @@ ErroNotebook 是一个围绕单题展开的 AI 错题工作台。项目重点不
 
 当前仓库已经从纯规划阶段进入 MVP 收口阶段，保留 Practice、Stats、Settings、Archive、推荐练习、学习状态、错因归纳等现有规划和入口。
 
+## 在线 Demo
+
+可直接访问：[https://errornote.husky36.top/](https://errornote.husky36.top/)
+
 ## 当前功能
 
 - 题目导入：支持图片上传和手动文本创建，不把 PDF 导入作为当前 MVP 主线。
