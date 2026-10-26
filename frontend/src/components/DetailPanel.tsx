@@ -162,11 +162,9 @@ export default function DetailPanel({
         expanded: expandedSections['answer-details'] ?? true,
         body: (
           <>
-            {content?.answerFormat ? <p><span className="analysis-highlight">答案格式：</span>{content.answerFormat}</p> : null}
             {(content?.blankAnswers ?? []).map((item, index) => <p key={`blank-${index}`}><span className="analysis-highlight">第 {index + 1} 空：</span>{item}</p>)}
             {(content?.scoringPoints ?? []).map((item) => <p key={`score-${item}`}><span className="analysis-highlight">得分点：</span>{item}</p>)}
             {(content?.rubric ?? []).map((item) => <p key={`rubric-${item}`}><span className="analysis-highlight">评分依据：</span>{item}</p>)}
-            {!content?.blankAnswers?.length && !content?.scoringPoints?.length && !content?.rubric?.length ? <p>暂无额外评分要点</p> : null}
           </>
         ),
       },
@@ -184,26 +182,26 @@ export default function DetailPanel({
           </>
         ),
       },
-    ];
+    ].filter((section) => section.key !== 'answer-details' || !!(content?.blankAnswers?.length || content?.scoringPoints?.length || content?.rubric?.length));
   }, [analysis, expandedSections, optionCount]);
 
   const structureNotices = useMemo(() => {
     const warnings = question?.structureWarnings ?? [];
     const notices: string[] = [];
     if (warnings.includes('options_incomplete') || warnings.some((item) => item.startsWith('missing_options_'))) {
-      notices.push('选项可能缺失，建议人工校准');
+      notices.push('选项可能缺失，请校准');
     }
     if (warnings.includes('llm_refine_failed') || warnings.includes('llm_refine_unavailable')) {
-      notices.push('LLM 结构校验失败，当前为规则解析结果');
+      notices.push('题面待校准');
     }
     if (warnings.includes('ocr_low_confidence') || (question?.qualityStatus === 'needs_review' && warnings.length === 0)) {
-      notices.push('低置信度或待校准状态，建议人工复核');
+      notices.push('识别结果待核对');
     }
     if (warnings.includes('ocr_code_review_recommended')) {
-      notices.push('请对照原图核对代码字符、类型名和指针符号');
+      notices.push('请核对代码字符与指针');
     }
     if (warnings.includes('ocr_math_layout_review_recommended')) {
-      notices.push('请对照原图核对公式、上下标和运算符');
+      notices.push('请核对公式和上下标');
     }
     return Array.from(new Set(notices));
   }, [question?.qualityStatus, question?.structureWarnings]);
@@ -294,7 +292,7 @@ export default function DetailPanel({
                 {question?.qualityStatus === 'needs_review' ? <span className="tag tag--review">待校准</span> : null}
               </div>
               <div className="sheet-status-group" aria-label="题目处理状态">
-                <span className="status-pill">{question?.parseSource === 'manual_corrected' ? '已人工校准' : question?.ocrStatus ? ocrStatusLabel(question.ocrStatus) : '待识别'}</span>
+                <span className="status-pill">{question?.parseSource === 'manual_corrected' ? '已校准' : question?.ocrStatus ? ocrStatusLabel(question.ocrStatus) : '待识别'}</span>
                 <span className={cx('status-pill', question?.analysisStatus === 'completed' && 'is-success')}>
                   {question?.ocrStatus === 'failed' ? '等待识别恢复' : analysisStatusLabel(question?.analysisStatus)}
                 </span>
@@ -331,10 +329,7 @@ export default function DetailPanel({
                   {structureNotices.map((notice) => (
                     <p key={notice}>{notice}</p>
                   ))}
-                  <span>
-                    {question?.parseSource ? `来源：${question.parseSource}` : '来源：规则解析'}
-                    {question?.structureConfidence != null ? `，置信度：${Math.round(question.structureConfidence * 100)}%` : ''}
-                  </span>
+                  {question?.structureConfidence != null ? <span>识别置信度：{Math.round(question.structureConfidence * 100)}%</span> : null}
                 </div>
               </div>
             ) : null}
@@ -385,7 +380,7 @@ export default function DetailPanel({
                           <button className="text-button" type="button" onClick={() => removeDraftOption(index)}>删除</button>
                         </div>
                       ))}
-                      {draftOptions.length === 0 ? <div className="empty-state">暂无选项，可手动新增 A/B/C/D</div> : null}
+                      {draftOptions.length === 0 ? <div className="empty-state">暂无选项</div> : null}
                     </div>
                   </div>
                 </div>
@@ -434,7 +429,7 @@ export default function DetailPanel({
                   {option.isWrong ? <span style={{ color: '#f07b7b', fontSize: 12, marginLeft: 4 }}>你的选择</span> : null}
                 </div>
               ))}
-              {!detailOptions.length ? <div className="empty-state">暂无选项，当前题型使用文本作答</div> : null}
+              {!detailOptions.length ? <div className="empty-state">暂无选项</div> : null}
               {multiChoice && detailOptions.length ? <div className="empty-state">可选择多个选项，点击后会保存当前组合</div> : null}
               {submittingAnswer ? <div className="empty-state">提交中...</div> : null}
             </div> : null}
@@ -456,10 +451,10 @@ export default function DetailPanel({
           <section className="analysis-panel">
             <h3 className="analysis-panel-title">解析</h3>
             {!analysis && question?.ocrStatus === 'failed' ? (
-              <div className="analysis-placeholder" role="alert">识别失败，请重试识别或编辑校准题干。</div>
+              <div className="analysis-placeholder" role="alert">识别失败，请重试或校准</div>
             ) : null}
             {!analysis && question?.ocrStatus !== 'failed' && ['queued', 'processing', 'pending'].includes(question?.analysisStatus ?? '') ? (
-              <div className="analysis-placeholder" role="status">{manualAnalysisPending ? '题干已人工校准，可手动生成解析。' : waitingForOCR ? '识别中，完成后会显示题干并继续解析。' : '解析中，AI 正在整理题干和解题步骤…'}</div>
+              <div className="analysis-placeholder" role="status">{manualAnalysisPending ? '待解析' : waitingForOCR ? '识别中' : '解析中'}</div>
             ) : null}
             {analysis ? analysisSections.map((section) => (
               <article key={section.key} className="accordion">

@@ -127,10 +127,8 @@ export default function ReasoningCenter({
                   </div>
                   <p>{analysis.content.summary || '暂无解析摘要'}</p>
                   {question?.categoryId && analysis.content.taxonomySuggestion && (analysis.content.taxonomySuggestion.categoryName || analysis.content.taxonomySuggestion.tagNames?.length) ? (
-                    <div className="taxonomy-suggestion" aria-label="AI 分类标签建议">
-                      <span>
-                        AI 已自动分类与打标签（来源：{analysis.provider || 'AI service'}，可在题目详情中修改）
-                      </span>
+                    <div className="taxonomy-suggestion" aria-label="分类与标签">
+                      <span>标签：</span>
                       {analysis.content.taxonomySuggestion.categoryName ? <strong>{analysis.content.taxonomySuggestion.categoryName}</strong> : null}
                       {analysis.content.taxonomySuggestion.tagNames?.map((tag) => <em key={tag}>{tag}</em>)}
                     </div>
@@ -157,20 +155,18 @@ export default function ReasoningCenter({
             {question && !analysis && question.ocrStatus === 'failed' ? (
               <article className="analysis-card" role="alert">
                 <div className="analysis-card-title">识别失败</div>
-                <p>请先重试识别或在右侧编辑校准题干，再生成解析。</p>
+                <p>重试识别或编辑校准</p>
               </article>
             ) : null}
             {question && !analysis && manualAnalysisPending ? (
               <article className="analysis-card" role="status">
-                <div className="analysis-card-title">题干已人工校准</div>
-                <p>题干已保存，可手动生成解析。</p>
+                <div className="analysis-card-title">待解析</div>
                 <button className="text-button" type="button" onClick={onReanalyze} disabled={reanalyzing}>生成解析</button>
               </article>
             ) : null}
             {question && !analysis && !manualAnalysisPending && question.ocrStatus !== 'failed' && ['queued', 'processing', 'pending'].includes(question.analysisStatus) ? (
               <article className="analysis-card analysis-card--pending" role="status">
                 <div className="analysis-card-title"><SparkleIcon size={18} /><span>{waitingForOCR ? '识别中' : '解析中'}</span></div>
-                <p>{waitingForOCR ? '正在识别图片，完成后会显示题干并继续生成解析。' : '题目已保存，正在生成结构化解析；完成后会自动刷新，无需手动刷新页面。'}</p>
               </article>
             ) : null}
 

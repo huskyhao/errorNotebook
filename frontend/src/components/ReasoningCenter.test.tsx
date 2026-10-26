@@ -32,6 +32,18 @@ test('queued OCR and manually corrected questions have distinct next steps', () 
   expect(screen.getByRole('status')).toHaveTextContent('识别中');
   expect(screen.queryByText('解析中')).not.toBeInTheDocument();
   rerender(<ReasoningCenter {...props} question={{ ...question, stem: '人工录入', ocrStatus: 'completed', parseSource: 'manual_corrected', analysisStatus: 'pending' }} />);
-  expect(screen.getByRole('status')).toHaveTextContent('题干已人工校准');
+  expect(screen.getByRole('status')).toHaveTextContent('待解析');
   expect(screen.getByRole('button', { name: '生成解析' })).toBeEnabled();
+});
+
+
+test('uses short progress and taxonomy labels', () => {
+  const question = { id: 1, stem: '题干', ocrStatus: 'completed', analysisStatus: 'completed', categoryId: 2 } as QuestionItem;
+  const analysis = { id: 1, questionId: 1, provider: 'ai-service', createdAt: '', content: {
+    answer: 'A', summary: '说明', taxonomySuggestion: { categoryName: '操作系统', tagNames: ['信号量'] },
+  } };
+  render(<ReasoningCenter {...props} question={question} analysis={analysis} />);
+  expect(screen.getByLabelText('分类与标签')).toHaveTextContent('标签：');
+  expect(screen.getByLabelText('分类与标签')).toHaveTextContent('信号量');
+  expect(screen.queryByText(/AI 已自动|来源：|可在题目详情/)).not.toBeInTheDocument();
 });

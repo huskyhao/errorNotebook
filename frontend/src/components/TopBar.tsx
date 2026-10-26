@@ -14,11 +14,7 @@ export default function TopBar({ onImport, importing = false, importProgress }: 
   const fileRef = useRef<HTMLInputElement | null>(null);
   const navigate = useNavigate();
 
-  const buttonLabel = importProgress && importProgress.total > 1
-    ? `导入中 ${importProgress.completed}/${importProgress.total}`
-    : importing
-      ? '导入中'
-      : '导入题目';
+  const buttonLabel = importing ? '上传中' : '导入题目';
 
   return (
     <header className="topbar">
@@ -30,6 +26,9 @@ export default function TopBar({ onImport, importing = false, importProgress }: 
               <UploadIcon />
               <span>{buttonLabel}</span>
             </button>
+            {importProgress && importProgress.total > 1 && (
+              <span role="status">处理中 {importProgress.completed}/{importProgress.total}</span>
+            )}
             {importProgress && importProgress.total > 1 && (
               <div className="batch-progress-bar">
                 <div

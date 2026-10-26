@@ -109,6 +109,7 @@ export default function QuestionWorkbenchPage() {
       if (active && (active.key.startsWith(`batch:`) || active.key.startsWith(`question:${previousQuestionId}:`))) {
         active.controller.abort();
         lifecyclePollRef.current = null;
+        if (active.key.startsWith('batch:')) setBatchProgress(null);
       }
     };
   }, [selectedQuestion?.id]);
@@ -116,6 +117,7 @@ export default function QuestionWorkbenchPage() {
   function stopLifecyclePolling() {
     lifecyclePollRef.current?.controller.abort();
     lifecyclePollRef.current = null;
+    setBatchProgress(null);
   }
 
   function mergePolledQuestion(question: QuestionItem) {
@@ -146,7 +148,7 @@ export default function QuestionWorkbenchPage() {
           if (selectedQuestionIdRef.current !== questionId) return;
           mergePolledQuestion(q);
           if (q.ocrStatus === 'needs_review' && !q.stem.trim()) {
-            setError('OCR 需要人工校准：题干尚未识别，请编辑题干后再继续解析');
+            setError('题干待校准');
             return;
           }
           if (q.analysisStatus === 'completed' || q.analysisStatus === 'needs_review') {
@@ -157,12 +159,11 @@ export default function QuestionWorkbenchPage() {
             if (selectedQuestionIdRef.current !== questionId) return;
             setAnalysis(analysisResult);
             setChatMessages(messages.length > 0 ? messages : buildConversation(q, analysisResult));
-            if (q.analysisStatus === 'needs_review') setError('解析已生成，但题面质量需要人工复核');
             return;
           }
           if (q.ocrStatus === 'failed' || q.analysisStatus === 'failed') {
             const job = await requestJson<JobItem>(`/jobs/${jobId}`, { signal: controller.signal }).catch(() => null);
-            const fallback = q.ocrStatus === 'failed' ? 'OCR 识别失败，可重试识别或手动校准' : 'AI 解析失败，可重试解析';
+            const fallback = q.ocrStatus === 'failed' ? '识别失败，请重试或校准' : '解析失败，请重试';
             setError(job?.errorMessage ? `${fallback}：${job.errorMessage}` : fallback);
             return;
           }
@@ -172,17 +173,16 @@ export default function QuestionWorkbenchPage() {
           if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
           networkFailures += 1;
           if (networkFailures >= 6) {
-            setError('暂时无法获取任务进度，请稍后重试；任务不会被重复提交');
+            setError('获取进度失败，请重试');
             return;
           }
           await waitWithAbort(Math.min(8000, delayMs * 2), controller.signal);
           delayMs = Math.min(8000, delayMs * 2);
         }
       }
-      if (!controller.signal.aborted) setError('解析等待超时，请检查任务状态后重试');
+      if (!controller.signal.aborted) setError('解析超时，请重试');
     } finally {
       if (lifecyclePollRef.current?.key === key) lifecyclePollRef.current = null;
-      if (selectedQuestionIdRef.current === questionId) setImporting(false);
     }
   }
 
@@ -284,126 +284,95 @@ export default function QuestionWorkbenchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeQuestionId]);
 
+  async function uploadImages<T>(path: string, formData: FormData): Promise<T> {
+    setImporting(true);
+    try {
+      return await requestJson<T>(path, { method: 'POST', body: formData });
+    } finally {
+      // The upload button owns only the HTTP upload, not OCR or analysis.
+      setImporting(false);
+    }
+  }
+
   async function handleImport(files: File[]) {
+    if (!files.length) return;
     stopLifecyclePolling();
     setAnalysis(null);
     setChatMessages([]);
-    // If single file, use existing import endpoint for faster UX
-    if (files.length === 1) {
-      setImporting(true);
-      setError('');
-      try {
-        const formData = new FormData();
-        formData.append('file', files[0]);
-        formData.append('sourceType', 'image');
-        const result = await requestJson<{ jobId: string; questionId: number; status: string }>('/questions/import', {
-          method: 'POST',
-          body: formData,
-        });
-        const placeholder: QuestionItem = {
-          id: result.questionId,
-          stem: '',
-          questionType: 'subjective',
-          ocrStatus: result.status || 'queued',
-          analysisStatus: 'queued',
-          sourceType: 'image',
-          isFavorited: false,
-          options: [],
-          qualityStatus: 'needs_review',
-        };
-        setSelectedQuestion(placeholder);
-        setQuestions((prev) => [placeholder, ...prev.filter((item) => item.id !== placeholder.id)]);
-        void pollQuestionLifecycle(result.questionId, result.jobId);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '导入失败');
-        setImporting(false);
-      }
-      return;
-    }
-
-    // Batch import for multiple files
-    setImporting(true);
     setError('');
     try {
       const formData = new FormData();
-      for (const file of files) {
-        formData.append('files', file);
-      }
       formData.append('sourceType', 'image');
+      if (files.length === 1) {
+        formData.append('file', files[0]);
+        const result = await uploadImages<{ jobId: string; questionId: number; status: string }>('/questions/import', formData);
+        const placeholder: QuestionItem = {
+          id: result.questionId, stem: '', questionType: 'subjective',
+          ocrStatus: result.status || 'queued', analysisStatus: 'queued',
+          sourceType: 'image', isFavorited: false, options: [], qualityStatus: 'needs_review',
+        };
+        // The first poll can resolve before React's selection effect runs.
+        selectedQuestionIdRef.current = placeholder.id;
+        setSelectedQuestion(placeholder);
+        setQuestions((prev) => [placeholder, ...prev.filter((item) => item.id !== placeholder.id)]);
+        void pollQuestionLifecycle(result.questionId, result.jobId);
+      } else {
+        files.forEach((file) => formData.append('files', file));
+        const result = await uploadImages<BatchImportResult>('/questions/batch-import', formData);
+        void pollBatchLifecycle(result);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '上传失败');
+    }
+  }
 
-      const result = await requestJson<BatchImportResult>('/questions/batch-import', {
-        method: 'POST',
-        body: formData,
-      });
-
-      setBatchProgress({ ...result, completed: 0, failed: 0 });
-
-      const batchKey = `batch:${result.batchId}`;
-      const batchController = new AbortController();
-      lifecyclePollRef.current = { key: batchKey, controller: batchController };
-      let delayMs = 1500;
-      let failures = 0;
-      const startedAt = Date.now();
-      const maxWaitMs = 5 * 60 * 1000;
-      while (!batchController.signal.aborted && Date.now() - startedAt < maxWaitMs) {
+  async function pollBatchLifecycle(result: BatchImportResult) {
+    const batchKey = `batch:${result.batchId}`;
+    const controller = new AbortController();
+    lifecyclePollRef.current = { key: batchKey, controller };
+    setBatchProgress({ ...result, completed: 0, failed: 0 });
+    let delayMs = 1500;
+    let failures = 0;
+    const startedAt = Date.now();
+    try {
+      while (!controller.signal.aborted && Date.now() - startedAt < 5 * 60 * 1000) {
         try {
-          const batch = await requestJson<BatchImportResult>(`/batch-imports/${result.batchId}`, { signal: batchController.signal });
+          const batch = await requestJson<BatchImportResult>(`/batch-imports/${result.batchId}`, { signal: controller.signal });
+          if (controller.signal.aborted) return;
           failures = 0;
           const completed = batch.questions.filter((q) => ['completed', 'needs_review'].includes(q.status)).length;
           const failed = batch.questions.filter((q) => q.status === 'failed').length;
           setBatchProgress({ ...batch, completed: completed + failed, failed });
-          if (batch.questions.every((q) => ['completed', 'failed', 'needs_review'].includes(q.status))) {
-            setImporting(false);
-            setBatchProgress(null);
+          if (completed + failed === batch.total) {
             lifecyclePollRef.current = null;
+            setBatchProgress(null);
             await loadQuestions();
             const firstSuccess = batch.questions.find((q) => ['completed', 'needs_review'].includes(q.status));
             if (firstSuccess?.questionId) await loadQuestionDetail(firstSuccess.questionId);
-            if (failed > 0) setError(`导入完成：${failed}/${batch.total} 个文件失败`);
+            if (failed > 0) setError(`${failed}/${batch.total} 张导入失败`);
             return;
           }
-          try {
-            await waitWithAbort(delayMs, batchController.signal);
-          } catch {
-            if (lifecyclePollRef.current?.key === batchKey) lifecyclePollRef.current = null;
-            setImporting(false);
-            setBatchProgress(null);
-            return;
-          }
+          await waitWithAbort(delayMs, controller.signal);
           delayMs = 1500;
         } catch {
-          if (batchController.signal.aborted) {
-            if (lifecyclePollRef.current?.key === batchKey) lifecyclePollRef.current = null;
-            setImporting(false);
-            setBatchProgress(null);
-            return;
-          }
+          if (controller.signal.aborted) return;
           failures += 1;
           if (failures >= 6) {
-            setError('获取批次进度失败，请稍后重试；任务仍在后台处理');
-            setImporting(false);
-            setBatchProgress(null);
-            if (lifecyclePollRef.current?.key === batchKey) lifecyclePollRef.current = null;
+            setError('获取进度失败，请重试');
             return;
           }
-          try {
-            await waitWithAbort(delayMs, batchController.signal);
-          } catch {
-            if (lifecyclePollRef.current?.key === batchKey) lifecyclePollRef.current = null;
-            setImporting(false);
-            setBatchProgress(null);
-            return;
-          }
+          await waitWithAbort(delayMs, controller.signal);
           delayMs = Math.min(8000, delayMs * 2);
         }
       }
-      setImporting(false);
-      setBatchProgress(null);
-      if (!batchController.signal.aborted) setError('批量导入等待超时，请稍后查看题库；任务不会被重复提交');
-      if (lifecyclePollRef.current?.key === batchKey) lifecyclePollRef.current = null;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '批量导入失败');
-      setImporting(false);
+      if (!controller.signal.aborted) setError('批量处理超时');
+    } catch {
+      // Cancellation also rejects the backoff wait.
+    } finally {
+      if (lifecyclePollRef.current?.key === batchKey) {
+        lifecyclePollRef.current = null;
+        setBatchProgress(null);
+      }
     }
   }
 
@@ -933,9 +902,8 @@ export default function QuestionWorkbenchPage() {
         />
       </div>
 
-      {loading ? <div className="global-toast">正在加载题目...</div> : null}
-      {saving ? <div className="global-toast">正在保存...</div> : null}
-      {reanalyzing ? <div className="global-toast">正在解析...</div> : null}
+      {loading ? <div className="global-toast">加载中</div> : null}
+      {saving ? <div className="global-toast">保存中</div> : null}
       {error ? <div className="global-toast is-error">{error}</div> : null}
       {categoryDeleteTarget ? (
         <ConfirmDialog
