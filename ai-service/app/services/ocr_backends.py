@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from app.core.config import settings
@@ -22,6 +22,7 @@ class OCRTextBlock:
 class OCRBackendResult:
     blocks: list[OCRTextBlock]
     engine: str
+    timings: dict[str, int] = field(default_factory=dict)
 
 
 class OCRBackend(Protocol):
@@ -71,48 +72,157 @@ class UnavailableOCRBackend:
 
 class PaddleOCRBackend:
     def __init__(self) -> None:
-        from paddleocr import PaddleOCR  # type: ignore
+        # One predictor, one dedicated thread: construction, warmup and inference
+        # share thread affinity. Never run concurrent calls on this predictor.
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import BoundedSemaphore
 
-        self._ocr = PaddleOCR(use_angle_cls=True, lang="ch")
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="paddleocr")
+        self._slots = BoundedSemaphore(max(1, settings.paddle_ocr_max_pending))
+        self._initialization = None
+        self._ocr = None
+        self.ready = False
+        self.error_code: str | None = None
+        self.init_ms = 0
+        self.download_ms = 0
+        self.warmup_ms = 0
+        self.models = [settings.paddle_ocr_det_model, settings.paddle_ocr_rec_model]
 
-    async def extract_text(self, *, file_bytes: bytes, filename: str, media_type: str) -> OCRBackendResult:
-        del media_type
-        import tempfile
+    async def initialize(self) -> None:
+        import asyncio
 
-        with tempfile.NamedTemporaryFile(suffix=_guess_suffix(filename), delete=False) as temp_file:
-            temp_file.write(file_bytes)
-            temp_path = temp_file.name
+        if self._initialization is None:
+            self._initialization = self._executor.submit(self._initialize_sync)
+        await asyncio.shield(asyncio.wrap_future(self._initialization))
+
+    def _initialize_sync(self) -> None:
+        import time
 
         try:
-            result = self._ocr.ocr(temp_path)
-        finally:
-            try:
-                import os
+            from app.services.ocr_model_cache import ensure_models
+            paths, self.download_ms = ensure_models(self.models)
+            started = time.perf_counter()
+            from paddleocr import PaddleOCR
 
-                os.remove(temp_path)
-            except OSError:
-                pass
+            self._ocr = PaddleOCR(
+                device="cpu",
+                text_detection_model_name=self.models[0],
+                text_recognition_model_name=self.models[1],
+                text_detection_model_dir=paths[0],
+                text_recognition_model_dir=paths[1],
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+                text_det_limit_side_len=settings.paddle_ocr_det_limit,
+                text_det_limit_type="max",
+                text_recognition_batch_size=8,
+                text_rec_score_thresh=0.0,
+                enable_mkldnn=True,
+                mkldnn_cache_capacity=5,
+                cpu_threads=max(1, settings.paddle_ocr_cpu_threads),
+            )
+            self.init_ms = int((time.perf_counter() - started) * 1000)
+            if settings.paddle_ocr_warmup:
+                import numpy as np
+                from PIL import Image, ImageDraw
 
-        blocks: list[OCRTextBlock] = []
-        for page in result or []:
-            if isinstance(page, dict):
-                rec_texts = page.get("rec_texts", []) or []
-                rec_scores = page.get("rec_scores", []) or []
-                for text, score in zip(rec_texts, rec_scores):
-                    text = str(text).strip()
-                    if text:
-                        blocks.append(OCRTextBlock(text=text, confidence=float(score)))
-            elif isinstance(page, list):
-                for line in page:
-                    try:
-                        text = str(line[1][0]).strip()
-                        confidence = float(line[1][1])
-                    except (IndexError, TypeError, ValueError):
-                        continue
-                    if text:
-                        blocks.append(OCRTextBlock(text=text, confidence=confidence))
+                image = Image.new("RGB", (640, 160), "white")
+                ImageDraw.Draw(image).text((20, 40), "OCR warmup 123 ABC", fill="black")
+                warmup_started = time.perf_counter()
+                list(self._ocr.predict(np.array(image)))
+                self.warmup_ms = int((time.perf_counter() - warmup_started) * 1000)
+            self.ready = True
+            logger.info("paddleocr.ready models=%s device=cpu threads=%s init_ms=%s warmup_ms=%s", self.models, settings.paddle_ocr_cpu_threads, self.init_ms, self.warmup_ms)
+        except Exception as exc:
+            self.error_code = "OCR_INITIALIZATION_FAILED"
+            logger.error("paddleocr.initialization_failed error_type=%s", type(exc).__name__)
+            raise AIServiceError(self.error_code, "本地 PaddleOCR 初始化失败；请检查依赖、模型缓存权限和模型下载日志。", True, 503) from exc
 
-        return OCRBackendResult(blocks=blocks, engine="paddleocr")
+    def close(self) -> None:
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
+    async def extract_text(self, *, file_bytes: bytes, filename: str, media_type: str) -> OCRBackendResult:
+        del filename, media_type
+        import asyncio
+        import contextvars
+        import time
+
+        await self.initialize()
+        if not self._slots.acquire(blocking=False):
+            raise AIServiceError("OCR_BUSY", "本地 OCR 队列已满，请稍后重试。", True, 429)
+        queued_at = time.perf_counter()
+        context = contextvars.copy_context()
+        future = self._executor.submit(context.run, self._extract_sync, file_bytes, queued_at)
+        # Release only when native inference actually ends, including cancelled HTTP requests.
+        future.add_done_callback(lambda _: self._slots.release())
+        return await asyncio.shield(asyncio.wrap_future(future))
+
+    def _extract_sync(self, file_bytes: bytes, queued_at: float) -> OCRBackendResult:
+        import io
+        import time
+        import numpy as np
+        from PIL import Image, ImageOps, UnidentifiedImageError
+
+        started = time.perf_counter()
+        queue_ms = int((started - queued_at) * 1000)
+        try:
+            with Image.open(io.BytesIO(file_bytes)) as source:
+                if source.width * source.height > 25_000_000:
+                    raise AIServiceError("OCR_IMAGE_TOO_LARGE", "图片像素超过本地 OCR 的 2500 万限制，请裁剪后重试。", False, 413)
+                image = ImageOps.exif_transpose(source).convert("RGB")
+                # Keep ordinary screenshots legible to the lightweight detector.
+                # Original bytes remain untouched for storage and later analysis.
+                if settings.ocr_enable_preprocess and image.width < settings.paddle_ocr_det_limit / 1.1:
+                    scale = min(settings.paddle_ocr_det_limit / image.width, 2.0)
+                    image = image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.LANCZOS)
+                rgb = np.array(image)
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise AIServiceError("OCR_INVALID_IMAGE", "图片无法解码，请重新上传有效图片。", False, 400) from exc
+        inference_started = time.perf_counter()
+        try:
+            pages = list(self._ocr.predict(rgb[:, :, ::-1].copy()))
+            blocks = [block for page in pages for block in _paddle_page_blocks(page)]
+        except Exception as exc:
+            logger.error("paddleocr.inference_failed error_type=%s", type(exc).__name__)
+            raise AIServiceError("OCR_INFERENCE_FAILED", "本地 PaddleOCR 推理失败，请检查服务日志后重试。", True, 502) from exc
+        if not blocks:
+            raise AIServiceError("OCR_EMPTY_RESULT", "本地 PaddleOCR 未识别到文字，请裁剪、换清晰图片或人工录入。", False, 422)
+        return OCRBackendResult(blocks=blocks, engine="paddleocr", timings={
+            "queueMs": queue_ms,
+            "inferenceMs": int((time.perf_counter() - inference_started) * 1000),
+            "decodeMs": int((inference_started - started) * 1000),
+        })
+
+
+def _paddle_page_blocks(page: dict) -> list[OCRTextBlock]:
+    """Restore rows from v3 rec_polys; join fragments, keep code indentation."""
+    texts, scores, polygons = page["rec_texts"], page["rec_scores"], page["rec_polys"]
+    if len(texts) != len(scores) or len(texts) != len(polygons):
+        raise ValueError("inconsistent PaddleOCR output")
+    fragments = []
+    for text, score, polygon in zip(texts, scores, polygons):
+        if not str(text).strip():
+            continue
+        xs, ys = [float(p[0]) for p in polygon], [float(p[1]) for p in polygon]
+        fragments.append((min(xs), min(ys), max(xs), max(ys), str(text).strip(), float(score)))
+    fragments.sort(key=lambda f: ((f[1] + f[3]) / 2, f[0]))
+    rows: list[list[tuple]] = []
+    for fragment in fragments:
+        center = (fragment[1] + fragment[3]) / 2
+        if rows and abs(center - (rows[-1][0][1] + rows[-1][0][3]) / 2) < 0.45 * min(fragment[3] - fragment[1], rows[-1][0][3] - rows[-1][0][1]):
+            rows[-1].append(fragment)
+        else:
+            rows.append([fragment])
+    left = min((f[0] for f in fragments), default=0)
+    blocks = []
+    for row in rows:
+        row.sort(key=lambda f: f[0])
+        char_width = max(4.0, (row[0][2] - row[0][0]) / max(1, len(row[0][4])))
+        indent = min(32, max(0, round((row[0][0] - left) / char_width)))
+        text = " " * indent + " ".join(f[4] for f in row)
+        score = sum(f[5] * len(f[4]) for f in row) / sum(len(f[4]) for f in row)
+        blocks.append(OCRTextBlock(text, score))
+    return blocks
 
 
 def build_ocr_backend() -> OCRBackend:

@@ -1275,3 +1275,11 @@ Question 是业务组织中心。QuestionAsset、Analysis、Job、ChatMessage、
 图片分析优先使用 Go 转发的原图调用视觉 provider；视觉 provider 暂时不可达时，Python 在文本 provider 可用的前提下基于 OCR 结果降级解析并标记 `multimodal_fallback_to_ocr`，两者都不可用则明确失败并由 Go 重试，禁止合成任何示例题面、答案或摘要充当成功结果。
 
 本轮不引入账号体系、用户迁移、UserSkillProfile、向量库、知识图谱或 LangGraph。
+
+# 21. 当前验证优先级
+
+已有三端 MVP，优先验证导入 → OCR → 题干可用 → 解析的真实闭环，分别观察本地推理、规则解析、可选远程结构修整、Go 排队与前端呈现时间。OCR 完成即保存并刷新题干，不等待解析。
+
+不新增服务、分布式队列、账户体系或 LangGraph。模型质量和接口成功率分别验收；含图题保留原图，代码和公式允许人工校准。现有 P0/P1 runner 是离线 smoke，不能当作逐例真实质量报告；后续补金标和浏览器行为回归时应明确范围。
+
+本机 Docker 的 OCR 基线采用 PaddleOCR CPU，固定 mobile 检测 + server 文字识别；模型与缓存、推理线程、并发上限和本地/远程耗时边界见 README 与专项实测报告。解析、追问继续沿用原配置，前端仍只调用 Go。OCR 失败可重试或人工校准；人工校准保留失败 Job 和来源，待用户显式生成解析，不伪造识别成功结果。此基线不代表线上已切换，也不代表普通 OCR 能理解图形、公式排版或代码语义。

@@ -222,6 +222,8 @@ Go 调 Python 时保证 `question.warnings` 即使为空也序列化为 `[]`，�
 
 `PATCH /api/v1/questions/{id}`
 
+OCR 失败后可用此接口提交非空人工题干。保存后 `parseSource=manual_corrected`，题目 `ocrStatus=completed` 表示题干已可用；原 OCR Job 的 failed 和错误保留，不生成虚假 OCR 原文。此前没有进入分析任务的题目改为 `analysisStatus=pending`，前端显示“已人工校准 / 待解析”，通过显式解析动作继续，不自动外发原图。
+
 请求：
 
 ```json

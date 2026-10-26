@@ -50,14 +50,13 @@ ErroNotebook/
 ├── webview/          # 页面视觉参考图
 ├── project.md        # 产品、架构、接口和数据模型详细规划
 ├── webdesign.md      # 前端页面、布局、交互和视觉规划
-├── talk.md           # 协作记录、阶段结论和推进建议
 ├── README.md         # 项目入口说明
 └── LICENSE           # MIT License
 ```
 
 ## Docker 一键启动（推荐）
 
-Docker 模式会同时启动 React 前端、Go 后端、Python AI 服务和 MySQL。AI 服务默认不生成演示 OCR、解析或聊天内容：没有配置真实 OCR/LLM 时，导入任务会明确失败并返回可操作的配置提示。
+Docker 模式会同时启动 React 前端、Go 后端、Python AI 服务和 MySQL。推荐本地使用下面的 PaddleOCR 覆盖配置；图片转写在本机 CPU 执行，不通过远程视觉模型。解析、追问和异常题面的可选文本结构修整仍沿用服务端模型配置；没有真实能力时明确失败，不生成演示结果。
 
 ### 1. 准备 Docker Desktop
 
@@ -73,19 +72,27 @@ docker compose version
 ### 2. 配置环境变量
 
 ```powershell
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-`.env` 已被 Git 忽略，不会上传到 GitHub。请填写文本模型的 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`；图片 OCR 可配置 `VISION_*`，或在容器/主机中安装 PaddleOCR。请至少在对外部署前修改 `MYSQL_ROOT_PASSWORD`。
+`.env` 已被 Git 忽略；已有文件不要覆盖。填写文本模型的 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`；`VISION_*` 用于后续图片解析/追问。本地覆盖配置固定 `OCR_BACKEND=paddleocr`，优先级高于 `.env` 中的 `auto/vision`。请至少在对外部署前修改 `MYSQL_ROOT_PASSWORD`。
 
 ### 3. 构建并启动完整项目
 
 ```powershell
-docker compose up -d --build
-docker compose ps
+docker compose -f docker-compose.yml -f docker-compose.paddleocr.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.paddleocr.yml ps
 ```
 
-第一次构建需要下载基础镜像和依赖，耗时取决于网络。所有服务显示 `healthy` 后访问：
+若模型配置已在 `ai-service/.env`（本机当前情况），可复用该文件，不必复制或改写密钥：
+
+```powershell
+docker compose --env-file ai-service/.env -f docker-compose.yml -f docker-compose.paddleocr.yml up -d --build
+```
+
+若同时需要根目录数据库/端口配置，先传 `--env-file .env`，再传 `--env-file ai-service/.env`；后者同名值优先。后续 `up/logs/ps` 使用同一组参数。
+
+第一次构建下载 CPU 依赖；AI 启动下载指定的 `PP-OCRv5_mobile_det`、`PP-OCRv5_server_rec`，然后预热。模型保存在 `paddleocr-models` volume，重建镜像或重启复用缓存。启动完成后健康检查应显示 `ocrBackend=paddleocr`、`ocrReady=true` 和两个模型名称，不能只看配置名。首次下载未结束时服务尚未监听或不健康；下载失败可检查日志并重启，绝不回退到远程转写。所有服务显示 `healthy` 后访问：
 
 | 入口 | 地址 |
 | --- | --- |
@@ -99,7 +106,7 @@ docker compose ps
 ### 4. 查看日志或停止
 
 ```powershell
-docker compose logs -f
+docker compose -f docker-compose.yml -f docker-compose.paddleocr.yml logs -f
 docker compose down
 ```
 
@@ -108,10 +115,27 @@ MySQL 数据保存在 `mysql-data` volume，上传图片保存在 `uploaded-file
 代码修改后重新构建：
 
 ```powershell
-docker compose up -d --build
+docker compose -f docker-compose.yml -f docker-compose.paddleocr.yml up -d --build
 ```
 
 在根目录 `.env` 中配置 `LLM_BACKEND=openai_compatible`、`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`，以及可选的 `VISION_*`。图片 OCR 使用视觉模型时设为 `OCR_BACKEND=vision`；`auto` 会优先选择已配置的视觉模型，其次尝试本机 PaddleOCR。若两者都不可用，任务会以 `OCR_PROVIDER_UNAVAILABLE` 失败；`OCR_BACKEND=mock` 已移除。配置后重新启动，密钥不要写入 Compose 文件或提交到 Git。
+
+上述 `auto/vision` 选择只用于未加载本地覆盖文件的基础配置；基础镜像不安装 PaddleOCR，适合现有远程 provider 部署。PaddleOCR 覆盖文件仅供本机开发，不与服务器的 256MB 资源覆盖叠加，也不代表线上已切换。
+
+### 本地 OCR 检查与真实测试
+
+```powershell
+Invoke-RestMethod http://localhost:8001/internal/v1/health
+python ai-service/scripts/benchmark_ocr_http.py case/MCQ case/Subjective/20.png --expected-backend paddleocr --save-responses --label paddle-sequential
+python ai-service/scripts/benchmark_ocr_http.py case/MCQ/2.jpg case/MCQ/6.png case/Subjective/20.png --expected-backend paddleocr --repeat 3 --concurrency 2 --save-responses --label paddle-concurrent
+docker stats --no-stream erro-notebook-ai-service-1
+```
+
+脚本通过实际 HTTP 测试，不向业务题库创建题目。汇总在忽略目录 `logs/`，完整题面只在显式启用时保存到 `case/.results/`。报告区分模型初始化/预热、进程冷启动首次请求、稳定顺序请求、并发排队和后续解析。`inferenceMs` 是本机原生推理与结果恢复，`queueMs` 是专用线程排队，`refineMs/refineCalls` 是可选远程文本修整；`ocrMs` 包含这些阶段，不含后续解题和浏览器轮询。
+
+本地配置限制 AI 为 4 CPU / 4 GiB，推理使用 4 线程、单个 predictor 串行复用，最多接受 4 个正在执行/排队的 OCR，超额返回可重试 `OCR_BUSY`。建议 Docker 至少分配 8 GiB 给四个服务及构建；实际测量见 [PaddleOCR 对照报告](ai-service/evals/reports/2026-10-26-paddleocr-local.md)。普通文字 OCR 不理解图形、不保证公式上下标和代码字符正确；含图题保留原图，复杂题需视觉解析或人工校准。
+
+如需验收完整本地上传链路且禁止任何外部模型调用，追加 `-f docker-compose.ocr-only.yml`：该模式只临时禁用文本/视觉 provider，不改写 `.env` 或密钥。确认 health 中两类 provider 均未配置后，可运行 `python ai-service/scripts/verify_local_import.py case/MCQ/2.jpg --local-only --analysis-wait 30`。这个脚本会新增一条业务题目；OCR 应完成，后续解析应明确失败。恢复正常解析时移除该覆盖文件重新启动。
 
 若本机的 `3000`、`8080` 或 `8001` 已被占用，可在 `.env` 中修改对应的 `FRONTEND_PORT`、`BACKEND_PORT` 或 `AI_SERVICE_PORT`。容器内 MySQL 不暴露宿主机端口，因此不会与你电脑上已有的 MySQL 冲突。
 
@@ -272,7 +296,6 @@ npm test
 - [project.md](./project.md)：产品定位、功能范围、系统架构、接口契约、数据模型和代码基线。
 - [webdesign.md](./webdesign.md)：前端页面规划、布局职责、交互状态和视觉方向。
 - [backend/API.md](./backend/API.md)：Go 后端当前 API 说明。
-- [talk.md](./talk.md)：协作记录、阶段结论和下一步建议。
 
 ## License
 

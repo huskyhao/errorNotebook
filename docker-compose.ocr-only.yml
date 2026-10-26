@@ -1,0 +1,7 @@
+# Optional acceptance mode: no external text/image model calls.
+# Existing keys and model settings remain untouched in local .env files.
+services:
+  ai-service:
+    environment:
+      LLM_BACKEND: disabled
+      VISION_BASE_URL: ""

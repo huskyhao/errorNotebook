@@ -542,6 +542,13 @@ func (s *QuestionService) UpdateQuestion(ctx context.Context, id int64, input Up
 			optionsForQuality = input.Options
 		}
 		question.ParseSource = "manual_corrected"
+		if strings.TrimSpace(question.Stem) != "" && question.OCRStatus == "failed" {
+			// Manual input resolves the question, not the historical failed OCR Job.
+			question.OCRStatus = "completed"
+			if question.AnalysisStatus == "queued" || question.AnalysisStatus == "" {
+				question.AnalysisStatus = "pending" // No analysis job was created after failed OCR.
+			}
+		}
 		if hasObviousStructureIssue(question.QuestionType, optionsForQuality) {
 			warningsJSON, _ := json.Marshal([]string{"options_incomplete"})
 			value := string(warningsJSON)
@@ -1220,7 +1227,18 @@ func (s *QuestionService) GetChatMessages(ctx context.Context, questionID int64)
 	return s.chatRepo.ListByQuestionID(questionID)
 }
 
-func (s *QuestionService) runOCRObject(ctx context.Context, question *models.Question, job *models.Job) error {
+func (s *QuestionService) runOCRObject(ctx context.Context, question *models.Question, job *models.Job) (resultErr error) {
+	startedAt := time.Now()
+	traceID := fmt.Sprintf("%s_attempt_%d", job.JobID, job.Attempts)
+	stage := "image_prepare"
+	defer func() {
+		status := "completed"
+		if resultErr != nil {
+			status = "failed"
+		}
+		log.Printf("[task-worker] event=ocr.pipeline.%s job=%s question_id=%d trace_id=%s stage=%s duration_ms=%d", status, job.JobID, question.ID, traceID, stage, time.Since(startedAt).Milliseconds())
+	}()
+	log.Printf("[task-worker] event=ocr.pipeline.started job=%s question_id=%d trace_id=%s attempt=%d", job.JobID, question.ID, traceID, job.Attempts)
 	if s.objectStorage == nil || question.ImagePath == nil || strings.TrimSpace(*question.ImagePath) == "" {
 		return fmt.Errorf("source image is unavailable")
 	}
@@ -1242,23 +1260,29 @@ func (s *QuestionService) runOCRObject(ctx context.Context, question *models.Que
 	if err := tempFile.Close(); err != nil {
 		return fmt.Errorf("close ai input: %w", err)
 	}
+	log.Printf("[task-worker] event=ocr.image_prepared job=%s question_id=%d trace_id=%s duration_ms=%d", job.JobID, question.ID, traceID, time.Since(startedAt).Milliseconds())
 
 	question.OCRStatus = "processing"
 	job.ProcessingStage = "ocr"
 	if err := s.questionRepo.Update(question); err != nil {
 		return err
 	}
-	traceID := fmt.Sprintf("trace_ocr_%d", time.Now().UnixNano())
 	// OCR may call a remote vision model and therefore belongs on the async
 	// client. The short client is reserved for interactive health/status calls.
+	stage = "ai_request"
+	aiStartedAt := time.Now()
+	log.Printf("[task-worker] event=ocr.ai.started job=%s question_id=%d trace_id=%s", job.JobID, question.ID, traceID)
 	resp, err := s.aiClientAsync.ParseQuestionImage(ctx, question.ID, traceID, question.SourceType, tempPath)
 	if err != nil {
 		return fmt.Errorf("parse question image by ai service: %w", err)
 	}
+	log.Printf("[task-worker] event=ocr.ai.completed job=%s question_id=%d trace_id=%s duration_ms=%d ocr_ms=%d backend_ms=%d parser_ms=%d refine_ms=%d", job.JobID, question.ID, traceID, time.Since(aiStartedAt).Milliseconds(), resp.Cost["ocrMs"], resp.Cost["backendMs"], resp.Cost["parserMs"], resp.Cost["refineMs"])
 	if strings.TrimSpace(resp.RawText) == "" && strings.TrimSpace(resp.StructuredQuestion.Stem) == "" {
 		return fmt.Errorf("ocr returned an empty result")
 	}
 
+	stage = "persist"
+	persistStartedAt := time.Now()
 	question.Stem = strings.TrimSpace(resp.StructuredQuestion.Stem)
 	question.QuestionType = normalizeQuestionType(resp.StructuredQuestion.QuestionType)
 	if !models.IsSupportedQuestionType(question.QuestionType) {
@@ -1294,6 +1318,7 @@ func (s *QuestionService) runOCRObject(ctx context.Context, question *models.Que
 	if err := s.questionRepo.ReplaceOptions(question.ID, toQuestionOptions(question.ID, resp.StructuredQuestion.Options)); err != nil {
 		return err
 	}
+	log.Printf("[task-worker] event=ocr.persisted job=%s question_id=%d trace_id=%s duration_ms=%d stem_len=%d options_count=%d", job.JobID, question.ID, traceID, time.Since(persistStartedAt).Milliseconds(), len([]rune(question.Stem)), len(resp.StructuredQuestion.Options))
 	return nil
 }
 

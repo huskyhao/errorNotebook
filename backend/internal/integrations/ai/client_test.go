@@ -7,10 +7,46 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestOCRAndAnalysisCarryTraceHeaderMatchingPayload(t *testing.T) {
+	imagePath := filepath.Join(t.TempDir(), "question.png")
+	if err := os.WriteFile(imagePath, []byte("fixture-image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1024 * 1024); err != nil {
+			t.Fatal(err)
+		}
+		defer r.MultipartForm.RemoveAll()
+		traceID := r.FormValue("trace_id")
+		if r.URL.Path == "/internal/v1/analyze/question" {
+			var payload AnalyzeQuestionRequest
+			if err := json.Unmarshal([]byte(r.FormValue("payload")), &payload); err != nil {
+				t.Fatal(err)
+			}
+			traceID = payload.TraceID
+		}
+		if traceID == "" || r.Header.Get("X-Trace-Id") != traceID {
+			t.Errorf("header trace %q does not match payload %q", r.Header.Get("X-Trace-Id"), traceID)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"completed"}`))
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, 2*time.Second)
+	if _, err := client.ParseQuestionImage(context.Background(), 1, "ocr-1", "image", imagePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.AnalyzeQuestion(context.Background(), AnalyzeQuestionRequest{QuestionID: 1, TraceID: "analysis-1"}, imagePath); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestAgentActionContract(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

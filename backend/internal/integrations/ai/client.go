@@ -249,6 +249,7 @@ func (c *Client) ParseQuestionImage(
 		return nil, fmt.Errorf("build ocr request: %w", err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-Trace-Id", traceID)
 
 	var result OCRResponse
 	if err := c.doJSON(req, &result); err != nil {
@@ -309,6 +310,7 @@ func (c *Client) AnalyzeQuestion(
 		return nil, fmt.Errorf("build analyze request: %w", err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-Trace-Id", payload.TraceID)
 
 	var result AnalyzeQuestionResponse
 	if err := c.doJSON(req, &result); err != nil {

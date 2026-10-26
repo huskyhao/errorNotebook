@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from app.services.ocr_backends import OCRBackendResult, OCRTextBlock
 from app.services.question_structure_refiner import QuestionStructureRefiner
@@ -6,6 +8,30 @@ from app.services.question_structurer import QuestionStructurer
 
 
 class QuestionStructurerTest(unittest.TestCase):
+    def test_navigation_and_arrow_timer_are_removed_without_touching_math_or_raw_evidence(self) -> None:
+        lines = ["< 倒计时 00:15:19", "当 x < y 时，以下说法正确的是（）。", "A.选项一", "B.选项二", "C.选项三", "D.选项四", "上一题"]
+        result = QuestionStructurer().structure(
+            source_type="image", filename="q.png",
+            ocr_result=OCRBackendResult([OCRTextBlock(line, 0.95) for line in lines], "vision"),
+        )
+        self.assertEqual(result.structured_question.stem, "当 x < y 时，以下说法正确的是（）。")
+        self.assertEqual(result.raw_text, "\n".join(lines))
+        self.assertFalse(QuestionStructureRefiner._should_refine(result))
+
+    def test_four_labels_with_wrapping_or_duplicate_keys_still_need_refinement(self) -> None:
+        for lines in (
+            ["题干", "OA.选项第一行", "选项第二行", "B.选项二", "C.选项三", "D.选项四"],
+            ["题干", "OA.选项一", "B.选项二", "B.标号重复的选项三", "D.选项四"],
+        ):
+            with self.subTest(lines=lines):
+                result = QuestionStructurer().structure(
+                    source_type="image", filename="q.png",
+                    ocr_result=OCRBackendResult([OCRTextBlock(line, 0.95) for line in lines], "vision"),
+                )
+                self.assertEqual(len(result.structured_question.options), 4)
+                self.assertIn("options_incomplete", result.warnings)
+                self.assertTrue(QuestionStructureRefiner._should_refine(result))
+
     def test_chinese_period_option_separator_is_detected(self) -> None:
         ocr = OCRBackendResult(
             blocks=[
@@ -119,6 +145,51 @@ class _FailingRefineClient:
 
 
 class QuestionStructureRefinerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_complete_options_do_not_call_refiner_for_resolved_noise_or_cross_line_zero(self) -> None:
+        for lines in (
+            ["互斥和同步信号量初值分别为（）。", "A.0、1", "B.1、0", "C.1、1", "D.1、由用户确定"],
+            ["下列说法正确的是", "O A.选项一", "O B.选项二", "O C.选项三", "D。选项四", "O"],
+        ):
+            with self.subTest(lines=lines):
+                ocr = OCRBackendResult([OCRTextBlock(line, 0.95) for line in lines], "vision")
+                result = QuestionStructurer().structure(source_type="image", filename="q.png", ocr_result=ocr)
+                client = SimpleNamespace(create_structured_completion=AsyncMock())
+                refined = await QuestionStructureRefiner(client=client).refine(source_type="image", filename="q.png", result=result)
+                client.create_structured_completion.assert_not_awaited()
+                self.assertIs(refined, result)
+                self.assertEqual(len(refined.structured_question.options), 4)
+
+    async def test_non_choice_without_options_does_not_call_refiner(self) -> None:
+        for text, expected_type in (
+            ("给出二叉搜索树查找算法，并使用 C/C++ 描述算法思想。", "subjective"),
+            ("计算题：求出物体的加速度。", "calculation"),
+            ("简答题：简述进程和线程的区别。", "short_answer"),
+            ("判断题：信号量可以用于进程同步。", "true_false"),
+            ("填空题：请填入____。", "fill_blank"),
+        ):
+            with self.subTest(expected_type=expected_type):
+                result = QuestionStructurer().structure(
+                    source_type="image", filename="q.png",
+                    ocr_result=OCRBackendResult([OCRTextBlock(text, 0.95)], "vision"),
+                )
+                client = SimpleNamespace(create_structured_completion=AsyncMock())
+                refined = await QuestionStructureRefiner(client=client).refine(source_type="image", filename="q.png", result=result)
+                client.create_structured_completion.assert_not_awaited()
+                self.assertEqual(refined.structured_question.questionType, expected_type)
+                self.assertNotIn("options_not_detected", refined.warnings)
+
+    async def test_explicit_choice_without_options_still_calls_refiner(self) -> None:
+        result = QuestionStructurer().structure(
+            source_type="image", filename="q.png",
+            ocr_result=OCRBackendResult([OCRTextBlock("单选题：信号量初值应该为（）。", 0.95)], "vision"),
+        )
+        client = SimpleNamespace(create_structured_completion=AsyncMock(return_value=(
+            '{"stem":"信号量初值应该为（）。","questionType":"single_choice","options":[],"warnings":["options_not_detected"]}', 10,
+        )))
+        refined = await QuestionStructureRefiner(client=client).refine(source_type="image", filename="q.png", result=result)
+        client.create_structured_completion.assert_awaited_once()
+        self.assertIn("options_not_detected", refined.warnings)
+
     async def test_llm_refine_recovers_philosopher_options_and_clean_stem(self) -> None:
         raw_lines = [
             '解决"就餐哲学家问题"并避免死锁的一种方法是（）：',
@@ -191,6 +262,33 @@ class QuestionStructureRefinerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("missing_options_C", refined.warnings)
         self.assertLessEqual(refined.structured_question.metadata.ocrConfidence or 1, 0.62)
 
+
+
+class LocalPaddleStructureTest(unittest.TestCase):
+    def test_exam_chrome_and_decorated_option_labels_preserve_real_boundaries(self):
+        result = QuestionStructurer().structure(
+            source_type="image", filename="local.png",
+            ocr_result=OCRBackendResult(blocks=[OCRTextBlock(line, .9) for line in [
+                "15:01", "课堂", "26/31单选题（分值3分，难度：易）", "下图的覆盖数是（）",
+                "(a) 图有三个顶点", "(b) 条件成立", "(c) 保持连通", "bb√qi A.2", ") B．4", "c.Optimal", "O D.5",
+            ]], engine="paddleocr"),
+        )
+        self.assertTrue(result.structured_question.stem.startswith("下图的覆盖数是（）"))
+        self.assertIn("(a) 图有三个顶点", result.structured_question.stem)
+        self.assertEqual([o.key for o in result.structured_question.options], list("ABCD"))
+        self.assertNotIn("options_incomplete", result.warnings)
+        self.assertIn("15:01", result.raw_text)
+
+    def test_local_code_keeps_indentation_and_does_not_turn_members_into_options(self):
+        result = QuestionStructurer().structure(
+            source_type="image", filename="code.png",
+            ocr_result=OCRBackendResult(blocks=[OCRTextBlock(line, .9) for line in [
+                "请描述算法", "typedef struct Node {", "    int data;", "    b.left = 0;", "} Node;",
+            ]], engine="paddleocr"),
+        )
+        self.assertIn("    int data;", result.structured_question.stem)
+        self.assertEqual(result.structured_question.options, [])
+        self.assertIn("ocr_code_review_recommended", result.warnings)
 
 if __name__ == "__main__":
     unittest.main()

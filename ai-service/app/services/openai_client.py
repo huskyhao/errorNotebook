@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
 from app.core.config import settings
-from app.core.logging import format_log
+from app.core.logging import format_log, log_stage
 from app.services.ai_errors import AIServiceError
 
 logger = logging.getLogger("app.services.openai_client")
@@ -51,9 +52,11 @@ class OpenAICompatibleClient:
     async def _create_completion(self, *, messages: list[dict], structured: bool) -> tuple[str, int]:
         # urllib remains compatible with OpenAI-compatible endpoints, but runs in a
         # worker thread so the async server event loop is never blocked.
-        return await asyncio.to_thread(self._request, messages, structured)
+        with log_stage(logger, "provider.call", model=self.model, structured=structured):
+            return await asyncio.to_thread(self._request, messages, structured)
 
     def _request(self, messages: list[dict], structured: bool) -> tuple[str, int]:
+        started_at = time.perf_counter()
         url = f"{self.base_url}/chat/completions"
         payload: dict[str, object] = {
             "model": self.model,
@@ -63,10 +66,15 @@ class OpenAICompatibleClient:
         }
         if structured:
             payload["response_format"] = {"type": "json_object"}
-        logger.info(format_log("provider.request", provider="openai_compatible", model=self.model, timeout_seconds=self.timeout_seconds))
+        request_data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        logger.info(format_log(
+            "provider.request", provider="openai_compatible", model=self.model,
+            timeout_seconds=self.timeout_seconds, max_tokens=self.max_tokens,
+            request_bytes=len(request_data), payload_ms=int((time.perf_counter() - started_at) * 1000),
+        ))
         request = urllib.request.Request(
             url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            data=request_data,
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
             method="POST",
         )
@@ -89,7 +97,11 @@ class OpenAICompatibleClient:
             usage = body.get("usage") or {}
             tokens = usage.get("completion_tokens")
             completion_tokens = int(tokens) if tokens is not None else 0
-            logger.info(format_log("provider.response", provider="openai_compatible", model=self.model, completion_tokens=completion_tokens))
+            logger.info(format_log(
+                "provider.response", provider="openai_compatible", model=self.model,
+                completion_tokens=completion_tokens, response_bytes=len(response_bytes),
+                duration_ms=int((time.perf_counter() - started_at) * 1000),
+            ))
             return content, completion_tokens
         except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise OpenAICompatibleError("INVALID_OUTPUT", "AI provider returned an invalid response shape", True, 502) from exc

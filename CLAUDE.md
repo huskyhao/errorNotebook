@@ -42,9 +42,9 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8001
 python run_tests.py            # offline unit/contract tests
 ```
 
-Optional: `pip install paddleocr` for real OCR (defaults to mock backend). Swagger docs at `http://localhost:8001/docs`.
+Local CPU OCR uses the pinned `requirements-paddleocr.txt` and Docker PaddleOCR target; no mock success fallback. Swagger docs at `http://localhost:8001/docs`.
 
-Key env vars: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` (set to enable real LLM; defaults to mock), `OCR_BACKEND` (auto/mock/paddleocr). For diagram questions: `VISION_BASE_URL`, `VISION_API_KEY`, `VISION_MODEL` (set to enable vision-LLM fallback when OCR detects diagrams; defaults to Qwen3-VL-32B-Instruct).
+Key env vars: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` (set to enable real LLM), `OCR_BACKEND` (auto/vision/paddleocr). For diagram questions: `VISION_BASE_URL`, `VISION_API_KEY`, `VISION_MODEL` (set to enable vision-LLM fallback when OCR detects diagrams; defaults to Qwen3-VL-32B-Instruct).
 
 ### Frontend (`frontend/`)
 
@@ -74,7 +74,7 @@ Env: `REACT_APP_API_BASE_URL` (defaults to `http://localhost:8080/api/v1`).
 ### Python ai-service (`ai-service/app/`)
 - `api/routes/` — health, ocr, analysis, debug endpoints
 - `services/` — OCR service, analysis service, OpenAI (text) client, vision client (multimodal), question structurer
-- `services/ocr_backends.py` — `OCRBackend` protocol + Mock + PaddleOCR + factory
+- `services/ocr_backends.py` — `OCRBackend` protocol + Vision + PaddleOCR + explicit unavailable backend
 - `services/vision_service.py` — `VisionClient` for calling vision LLM (Qwen3-VL) to describe diagrams
 - `schemas/` — Pydantic request/response models
 - `core/config.py` — `Settings` dataclass from env vars
@@ -87,7 +87,7 @@ Env: `REACT_APP_API_BASE_URL` (defaults to `http://localhost:8080/api/v1`).
 ## Conventions
 
 - **AGENTS.md** defines product direction, service boundaries, and agent working principles — read it before making architectural changes.
-- **talk.md** is the collaboration log. Every conversation must be written to talk.md at the end of each session — prepend new entries at the top, don't append. This is a hard requirement, not a suggestion.
+- Ordinary progress stays in conversation; maintain stable decisions in their relevant documents when needed. Do not create a replacement conversation log.
 - **project.md** defines what to build; **webdesign.md** defines how pages should look and behave.
 - The Python service uses a protocol/implementation split for backends (OCR, LLM) — follow this pattern when adding new capabilities.
 - API prefix: `/api/v1` (external, Go) and `/internal/v1` (internal, Python).
@@ -95,4 +95,4 @@ Env: `REACT_APP_API_BASE_URL` (defaults to `http://localhost:8080/api/v1`).
 
 ## Current state
 
-The core loop uses database-backed jobs for import → OCR → analysis, then supports answer submission and question-scoped chat. Anonymous signed sessions scope questions, jobs, analyses, attachments, proposals, practice sessions and learning state. The Python service supports mock and OpenAI-compatible text/vision providers, while Go remains the only business API entry point. Go, Python and frontend tests are present; the Python offline runner and P0/P1 evaluation scripts do not require API credentials.
+The core loop uses database-backed jobs for import → OCR → analysis, then supports answer submission and question-scoped chat. All data belongs to the single deployment instance, without accounts or Cookie sessions. The Python service supports local PaddleOCR and configured OpenAI-compatible text/vision providers, while Go remains the only business API entry point. Go, Python and frontend tests are present; the Python offline runner and P0/P1 evaluation scripts do not require API credentials.

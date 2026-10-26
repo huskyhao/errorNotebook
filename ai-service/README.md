@@ -49,6 +49,22 @@
 
 ## 启动方式
 
+本机 Docker CPU PaddleOCR 推荐在仓库根目录运行：
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.paddleocr.yml up -d --build
+```
+
+固定依赖见 `requirements-paddleocr.txt`：PaddleOCR 3.3.2 / PaddlePaddle 3.2.2 / PaddleX 3.3.10，仅普通 OCR extra。显式使用 v5 mobile 检测 + server 识别（同机对照后保留更准确的识别器），关闭文档方向分类、去畸变、文字方向分类；不加载 PP-Structure、公式或视觉语言模型。首次启动在持久化 volume 下载模型并预热，一次初始化后复用。`GET /internal/v1/health` 返回实际后端、就绪状态、模型、初始化/预热时间；初始化失败返回 503 并保留明确错误。
+
+同步推理与模型初始化都在专用单线程 executor 执行，避免阻塞 FastAPI 事件循环或并发使用同一个 predictor。4 个 OCR 槽位含正在执行与排队，取消 HTTP 也不会提前释放仍在推理的槽位。原生异常、无法解码、无文字分别返回 `OCR_INFERENCE_FAILED`、`OCR_INVALID_IMAGE`、`OCR_EMPTY_RESULT`。模型缓存权限/下载故障返回 `OCR_INITIALIZATION_FAILED`；修复环境后重启，绝不伪成功或回退视觉 OCR。
+
+开启 `OCR_ENABLE_PREPROCESS` 时先处理 EXIF 方向，再把较小截图按最长检测边界放大（最多 2 倍，检测上限 1280），原图不变。原始文字保留 PaddleOCR 顺序、行与位置推导的缩进，置信度来自真实识别分数；这不保证代码语法、公式排版或图形语义。`cost.queueMs/decodeMs/inferenceMs` 补充本地阶段，`refineCalls` 记录异常结构的文本模型调用次数。结构修整没有关闭，发生时整个 OCR 管线含远程文本调用；后续图片解析仍可能把原图发给现有视觉 provider。
+
+OCR 响应兼容原字段，并补充 `ocrBackend/ocrModels/ocrConfidence/textBlocks`；顶层 `ocrConfidence` 和逐行分数保留真实 OCR 证据，metadata 置信度仍可能因结构缺损下调。`OCR_REFINE_TIMEOUT_SECONDS=30`、`OCR_REFINE_MAX_TOKENS=2000` 仅限制 OCR 文本结构修整，不修改解析或追问预算。
+
+用 `benchmark_ocr_http.py --expected-backend paddleocr` 核验实际就绪后端再上传；支持目录、`--repeat`、1～4 的 `--concurrency`、健康请求响应探测与 nearest-rank P95。完整启动、资源与全量测试命令见根目录 README，实测结论见 [本地报告](evals/reports/2026-10-26-paddleocr-local.md)。
+
 ```powershell
 cd ai-service
 python -m venv .venv
@@ -58,6 +74,41 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8001
 ```
 
 运行日志同时输出到启动终端和 `app/.log/<UTC 启动时间>.log`。解析日志只记录 trace、题目 ID、状态、耗时、token 和内容长度；不记录 API Key、完整题干或模型答案。结构或答案完整性校验失败时可检索 `analysis.validation_retry` 与 `analysis.validation_failed`。
+
+### 排查 OCR 等待时间
+
+日志行使用带毫秒的 UTC 时间（例如 `2026-10-26T01:23:45.678Z`，北京时间需加 8 小时），耗时使用单调时钟测量。启动时记录实际模型、超时和输出 token 上限。Go 转发 OCR/解析请求时会让 `X-Trace-Id` 与请求体中的 trace 一致；同一次 OCR 的 provider、规则解析和结构修整日志都会携带相同的 `trace_id`、`question_id`，并区分不同重试。
+
+| 事件或字段 | 用途 |
+| --- | --- |
+| `ocr.backend.started/completed/failed`、`backend_ms` | 原始识别后端耗时；视觉后端包含远程请求等待 |
+| `multimodal.call.*`、`multimodal.request/response` | 视觉调用总耗时、线程内请求耗时、图片原始字节数、JSON/base64 准备耗时 `payload_ms`、实际返回 token 数 |
+| `ocr.structure.*`、`parser_ms` | 本地规则解析耗时，已移除固定的 12 ms |
+| `ocr.refine.*`、`refine_ms` | 结构修整阶段；`structure_refine.skipped` 表示跳过及原因，`structure_refine.started` 表示准备进行二次文本模型调用 |
+| `provider.call.*`、`provider.request/response` | 文本模型耗时、失败安全码、实际返回 token 数 |
+| `ocr.completed` | 当前 OCR 的 `ocr_ms/backend_ms/parser_ms/refine_ms` 汇总 |
+| `ocr.pipeline.failed` | 识别失败时的 trace、安全错误码和总耗时 |
+
+OCR 响应保留 `cost.ocrMs`（整个 Python 识别与结构化链路）和 `cost.parserMs`，新增 `cost.backendMs`、`cost.refineMs`。`ocrMs` 已包含其他阶段，不能把它们重复相加；`multimodal.call`、`provider.call` 也属于所在阶段的内部耗时。非流式请求只能观测远程请求整体等待，暂不能分开远端排队、推理和网络耗时。
+
+本机运行后，从项目根目录查看最新日志：
+
+```powershell
+$ocrLog = Get-ChildItem .\ai-service\app\.log\*.log | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Get-Content -LiteralPath $ocrLog.FullName -Tail 120 -Wait
+```
+
+完整定位还需要 Go 的 `task.claimed`（等待时长）、`ocr.ai.completed`（调用 Python）、`ocr.persisted`（结果保存）日志。保存 Go 终端日志的方式见 `backend/README.md`。重启更新后的两端服务，再分别导入一张普通选择题和一张主观题；可按同一 `question_id` / `trace_id` 对照，不需要重新运行全套 case。
+
+启动 AI 服务后，也可从项目根目录顺序测试真实 HTTP OCR 接口：
+
+```powershell
+python ai-service/scripts/benchmark_ocr_http.py case/MCQ/1.jpg case/MCQ/6.png case/Subjective/20.png --save-responses --label local-check
+```
+
+脚本不依赖 MySQL，不创建业务题目或触发解题；会通过本地 AI 服务调用实际配置的 OCR/provider，并逐张打印客户端等待时间和各阶段耗时。汇总写入已忽略的 `logs/ocr-benchmark-*.json`；`--save-responses` 额外把完整 OCR 结果保存在已忽略的 `case/.results/`，用于人工核对，不在终端输出题面。`--repeat 3` 可重复相同输入，`--timeout` 默认 180 秒；该结果不包含 Go 排队、对象存储和浏览器轮询，不能代替全链路延迟。
+
+结构修整现在仅在规则结果仍有题干/选项缺损时调用模型：正常非选择题无选项不再报缺选项，规则已恢复的圆圈/句号噪声不再触发额外请求。显式选择题缺失选项、缺 C 等情况仍保留告警、二次修整和失败回退。
 
 启动后访问：
 

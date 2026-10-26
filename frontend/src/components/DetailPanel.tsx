@@ -81,6 +81,8 @@ export default function DetailPanel({
   onTagsChange,
 }: DetailPanelProps) {
   const [practiceTextAnswer, setPracticeTextAnswer] = useState('');
+  const waitingForOCR = !!question && !question.stem.trim() && ['queued', 'processing', 'pending'].includes(question.ocrStatus);
+  const manualAnalysisPending = question?.parseSource === 'manual_corrected' && question.analysisStatus === 'pending';
 
   useEffect(() => {
     setPracticeTextAnswer(question?.userAnswer ?? '');
@@ -197,6 +199,12 @@ export default function DetailPanel({
     if (warnings.includes('ocr_low_confidence') || (question?.qualityStatus === 'needs_review' && warnings.length === 0)) {
       notices.push('低置信度或待校准状态，建议人工复核');
     }
+    if (warnings.includes('ocr_code_review_recommended')) {
+      notices.push('请对照原图核对代码字符、类型名和指针符号');
+    }
+    if (warnings.includes('ocr_math_layout_review_recommended')) {
+      notices.push('请对照原图核对公式、上下标和运算符');
+    }
     return Array.from(new Set(notices));
   }, [question?.qualityStatus, question?.structureWarnings]);
 
@@ -286,9 +294,9 @@ export default function DetailPanel({
                 {question?.qualityStatus === 'needs_review' ? <span className="tag tag--review">待校准</span> : null}
               </div>
               <div className="sheet-status-group" aria-label="题目处理状态">
-                <span className="status-pill">{question?.ocrStatus ? ocrStatusLabel(question.ocrStatus) : '待识别'}</span>
+                <span className="status-pill">{question?.parseSource === 'manual_corrected' ? '已人工校准' : question?.ocrStatus ? ocrStatusLabel(question.ocrStatus) : '待识别'}</span>
                 <span className={cx('status-pill', question?.analysisStatus === 'completed' && 'is-success')}>
-                  {analysisStatusLabel(question?.analysisStatus)}
+                  {question?.ocrStatus === 'failed' ? '等待识别恢复' : analysisStatusLabel(question?.analysisStatus)}
                 </span>
                 {question?.ocrStatus === 'failed' ? (
                   <button className="text-button" type="button" onClick={onRetryOCR}>重试识别</button>
@@ -447,8 +455,11 @@ export default function DetailPanel({
           <>
           <section className="analysis-panel">
             <h3 className="analysis-panel-title">解析</h3>
-            {!analysis && ['queued', 'processing', 'pending'].includes(question?.analysisStatus ?? '') ? (
-              <div className="analysis-placeholder" role="status">解析中，AI 正在整理题干和解题步骤…</div>
+            {!analysis && question?.ocrStatus === 'failed' ? (
+              <div className="analysis-placeholder" role="alert">识别失败，请重试识别或编辑校准题干。</div>
+            ) : null}
+            {!analysis && question?.ocrStatus !== 'failed' && ['queued', 'processing', 'pending'].includes(question?.analysisStatus ?? '') ? (
+              <div className="analysis-placeholder" role="status">{manualAnalysisPending ? '题干已人工校准，可手动生成解析。' : waitingForOCR ? '识别中，完成后会显示题干并继续解析。' : '解析中，AI 正在整理题干和解题步骤…'}</div>
             ) : null}
             {analysis ? analysisSections.map((section) => (
               <article key={section.key} className="accordion">

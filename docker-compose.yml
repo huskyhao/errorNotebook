@@ -26,6 +26,7 @@ services:
   ai-service:
     build:
       context: ./ai-service
+      target: base
     restart: unless-stopped
     environment:
       APP_NAME: ${APP_NAME:-ErroNotebook AI Service}

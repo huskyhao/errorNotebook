@@ -178,6 +178,34 @@ go test ./...
 
 The service and repository layers include unit tests; run the command above before delivery.
 
+## OCR 耗时日志
+
+应用日志使用 `[UTC]` 标记和微秒时间戳。OCR 以 `job`、`question_id`、`trace_id` 关联 Python 日志；`trace_id` 包含 job 和重试次数。关键事件：
+
+- `task.claimed`：`ready_wait_ms` 表示从任务可执行时间到当前领取的等待，`job_age_ms` 表示任务创建至今的总时长。重试退避不计入 `ready_wait_ms`；租约回收场景仍需结合 `attempt` 判断。
+- `ocr.image_prepared`：从本次 OCR 开始到图片读取、临时文件准备完成的耗时。
+- `ocr.ai.started/completed`：调用 Python 的总耗时及其返回的 `ocr_ms/backend_ms/parser_ms/refine_ms`；这些内部耗时已包含在调用总耗时内。
+- `ocr.persisted`：题干、选项保存完成的耗时；此后题干可被前端下一次轮询读到。
+- `ocr.pipeline.completed/failed`：本次 OCR 执行总耗时，失败时包含停留阶段。`task.completed/failed` 另记录整个 worker 任务耗时。
+- `analysis.ai.started/completed/failed`：独立记录自动解析，避免把解析等待误算成 OCR。
+
+本机直接运行时，可在 `backend/` 保存终端日志，便于后续读取：
+
+```powershell
+New-Item -ItemType Directory -Force .\logs | Out-Null
+go run ./cmd/server/ 2>&1 | Tee-Object -FilePath .\logs\backend.log -Append
+```
+
+`logs/` 已被 Git 忽略。Python 自带文件日志位于 `ai-service/app/.log/`；Go 默认仍输出终端。Docker 运行时，在项目根目录执行以下命令更新两端镜像并复现，再保存最近十分钟的容器日志：
+
+```powershell
+docker compose up -d --build backend ai-service
+New-Item -ItemType Directory -Force .\logs | Out-Null
+docker compose logs --since 10m --timestamps backend ai-service | Set-Content -LiteralPath .\logs\ocr-run.log -Encoding utf8
+```
+
+生产环境若使用 `docker-compose.server.yml`，构建、重启、取日志时沿用对应的 Compose 文件组合；本轮没有部署服务器。上传本身和浏览器呈现时间不包含在 Python `ocrMs` 中；若后台耗时明显小于体感，需要继续结合浏览器 Network 和 1.2 秒轮询间隔排查。
+
 ## Single-instance data model
 
 The backend does not create users, accounts, login state, cookies or browser sessions. The frontend calls the Go API directly, and all data in the configured MySQL database belongs to this deployment. Categories and tags are ordinary instance-wide vocabulary and can be edited from the workbench.

@@ -50,12 +50,17 @@ func (s *QuestionService) taskWorkerLoop(ctx context.Context, workerID int, poll
 			continue
 		}
 		s.updateBatchItem(job.JobID, "processing", job.ProcessingStage, "")
-		log.Printf("[task-worker] claimed worker=%d job=%s type=%s attempt=%d", workerID, job.JobID, job.JobType, job.Attempts)
+		readyAt := job.CreatedAt
+		if job.NextRunAt != nil && job.NextRunAt.After(readyAt) {
+			readyAt = *job.NextRunAt
+		}
+		log.Printf("[task-worker] event=task.claimed worker=%d job=%s question_id=%d type=%s attempt=%d ready_wait_ms=%d job_age_ms=%d", workerID, job.JobID, job.QuestionID, job.JobType, job.Attempts, time.Since(readyAt).Milliseconds(), time.Since(job.CreatedAt).Milliseconds())
 		s.processClaimedJob(ctx, job)
 	}
 }
 
 func (s *QuestionService) processClaimedJob(parent context.Context, job *models.Job) {
+	startedAt := time.Now()
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
 
@@ -69,8 +74,10 @@ func (s *QuestionService) processClaimedJob(parent context.Context, job *models.
 		err = fmt.Errorf("unsupported job type: %s", job.JobType)
 	}
 	if err == nil {
+		log.Printf("[task-worker] event=task.completed job=%s question_id=%d type=%s attempt=%d duration_ms=%d", job.JobID, job.QuestionID, job.JobType, job.Attempts, time.Since(startedAt).Milliseconds())
 		return
 	}
+	log.Printf("[task-worker] event=task.failed job=%s question_id=%d type=%s attempt=%d duration_ms=%d", job.JobID, job.QuestionID, job.JobType, job.Attempts, time.Since(startedAt).Milliseconds())
 	s.failOrRetryJob(job, err)
 }
 
@@ -136,10 +143,14 @@ func (s *QuestionService) processAnalysisJob(ctx context.Context, job *models.Jo
 		return err
 	}
 	defer cleanup()
+	aiStartedAt := time.Now()
+	log.Printf("[task-worker] event=analysis.ai.started job=%s question_id=%d trace_id=%s has_image=%t", job.JobID, question.ID, req.TraceID, imagePath != "")
 	resp, err := s.aiClientAsync.AnalyzeQuestion(ctx, req, imagePath)
 	if err != nil {
+		log.Printf("[task-worker] event=analysis.ai.failed job=%s question_id=%d trace_id=%s duration_ms=%d", job.JobID, question.ID, req.TraceID, time.Since(aiStartedAt).Milliseconds())
 		return fmt.Errorf("call ai service: %w", err)
 	}
+	log.Printf("[task-worker] event=analysis.ai.completed job=%s question_id=%d trace_id=%s duration_ms=%d llm_ms=%d", job.JobID, question.ID, req.TraceID, time.Since(aiStartedAt).Milliseconds(), resp.Cost["llmMs"])
 	if isPlaceholderAnalysisAnswer(question.QuestionType, resp.Analysis.Answer) {
 		return fmt.Errorf("validate analysis answer: subjective answer is a placeholder")
 	}

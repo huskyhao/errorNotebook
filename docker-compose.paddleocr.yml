@@ -1,0 +1,25 @@
+# Local CPU development only. Do not combine with docker-compose.server.yml.
+services:
+  ai-service:
+    build:
+      target: paddleocr
+    environment:
+      OCR_BACKEND: paddleocr
+      PADDLE_OCR_DET_MODEL: PP-OCRv5_mobile_det
+      PADDLE_OCR_REC_MODEL: PP-OCRv5_server_rec
+      PADDLE_OCR_CPU_THREADS: "4"
+      PADDLE_OCR_MAX_PENDING: "4"
+      PADDLE_OCR_DET_LIMIT: "1280"
+      PADDLE_OCR_WARMUP: "true"
+      OCR_REFINE_TIMEOUT_SECONDS: "30"
+      OCR_REFINE_MAX_TOKENS: "2000"
+    volumes:
+      - paddleocr-models:/home/ocr/.paddlex
+    mem_limit: 4g
+    cpus: 4
+    healthcheck:
+      start_period: 300s
+      retries: 30
+
+volumes:
+  paddleocr-models:

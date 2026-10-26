@@ -22,10 +22,12 @@ def question_type_guidance(question_type: str) -> str:
 def infer_question_type(stem: str, raw_text: str, has_options: bool) -> str:
     """只做低风险规则推断，无法确认时交给用户或 LLM 校准。"""
     text = f"{stem}\n{raw_text}".lower()
-    if has_options:
+    explicit_judgment = any(marker in text for marker in ("判断题", "正确或错误", "对或错", "正确/错误"))
+    explicit_choice = any(marker in text for marker in ("选择题", "单选题", "多选题", "单项选择", "多项选择", "不定项选择"))
+    if has_options or explicit_choice or explicit_judgment:
         if any(marker in text for marker in ("多选", "多项选择", "不定项选择")):
             return "multiple_choice"
-        if any(marker in text for marker in ("判断题", "正确或错误", "对或错", "正确/错误")):
+        if explicit_judgment:
             return "true_false"
         return "single_choice"
     if any(marker in text for marker in ("填空题", "请填入", "括号中", "____", "（ ）", "( )", "（）")):

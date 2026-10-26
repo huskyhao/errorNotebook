@@ -15,6 +15,9 @@ import (
 )
 
 func main() {
+	// Application logs and AI logs use explicit UTC timestamps for correlation.
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.LUTC)
+	log.SetPrefix("[UTC] ")
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("load config failed: %v", err)

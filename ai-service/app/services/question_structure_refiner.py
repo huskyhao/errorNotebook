@@ -3,13 +3,15 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import Protocol
 
 from pydantic import ValidationError
 
 from app.core.logging import format_log
+from app.core.config import settings
 from app.schemas.question import OptionItem, QuestionMetadata, StructuredQuestion
-from app.services.openai_client import OpenAICompatibleError, build_openai_client
+from app.services.openai_client import OpenAICompatibleClient, OpenAICompatibleError, build_openai_client
 from app.services.question_structurer import StructuredQuestionResult, strip_question_ui_prefix
 from app.services.question_type_prompts import QUESTION_TYPE_GUIDANCE
 
@@ -48,6 +50,9 @@ def _extract_json(text: str) -> str:
 class QuestionStructureRefiner:
     def __init__(self, client: StructuredCompletionClient | None = None, use_default_client: bool = True) -> None:
         self._client = client if client is not None else (build_openai_client() if use_default_client else None)
+        if client is None and isinstance(self._client, OpenAICompatibleClient):
+            # OCR structure repair has its own budget; analysis/chat keep theirs.
+            self._client = replace(self._client, timeout_seconds=settings.ocr_refine_timeout_seconds, max_tokens=settings.ocr_refine_max_tokens)
 
     async def refine(
         self,
@@ -57,10 +62,14 @@ class QuestionStructureRefiner:
         result: StructuredQuestionResult,
     ) -> StructuredQuestionResult:
         if not self._should_refine(result):
+            logger.info(format_log("structure_refine.skipped", reason="not_needed"))
             return result
 
         if self._client is None:
+            logger.info(format_log("structure_refine.skipped", reason="client_unavailable"))
             return self._fallback(result, "llm_refine_unavailable")
+
+        logger.info(format_log("structure_refine.started", warnings=result.warnings))
 
         system_prompt = (
             "你是 ErroNotebook 的 OCR 题面结构校验器，只负责修正题干、题型和选项边界。"
@@ -100,12 +109,13 @@ class QuestionStructureRefiner:
                 format_log(
                     "structure_refine.failed",
                     filename=filename,
-                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    error_code=getattr(exc, "code", "INVALID_OUTPUT"),
                 )
             )
             return self._fallback(result, "llm_refine_failed")
 
-        warnings = self._merge_warnings(result.warnings, refined.warnings, refined.options)
+        warnings = self._merge_warnings(result.warnings, refined.warnings, refined.options, refined.questionType)
         refined.warnings = warnings
         refined.rawText = result.raw_text
         refined.metadata.extractionMethod = "llm_refined"
@@ -131,10 +141,13 @@ class QuestionStructureRefiner:
         warning_set = set(result.warnings)
         if any(item.startswith("missing_options_") for item in warning_set):
             return True
-        if warning_set.intersection({"options_incomplete", "options_not_detected", "stem_missing", "ocr_option_noise_removed"}):
+        if warning_set.intersection({"options_incomplete", "stem_missing"}):
             return True
-        raw = result.raw_text
-        return bool(re.search(r"\b[Oo0〇○]\s*[A-D][\.、．:：。]", raw) or re.search(r"^[A-D]。", raw, re.MULTILINE))
+        # Noise already resolved by the rule parser is not a reason for a
+        # second remote request. In particular, "0\nC." is not an OCR prefix.
+        return "options_not_detected" in warning_set and result.structured_question.questionType in {
+            "single_choice", "multiple_choice",
+        }
 
     @staticmethod
     def _build_structured_question(*, payload: dict, base: StructuredQuestion, source_type: str) -> StructuredQuestion:
@@ -174,12 +187,17 @@ class QuestionStructureRefiner:
         )
 
     @staticmethod
-    def _merge_warnings(rule_warnings: list[str], refined_warnings: list[str], options: list[OptionItem]) -> list[str]:
+    def _merge_warnings(rule_warnings: list[str], refined_warnings: list[str], options: list[OptionItem], question_type: str) -> list[str]:
         warnings = list(dict.fromkeys([*rule_warnings, *refined_warnings, "llm_refined"]))
+        if question_type not in {"single_choice", "multiple_choice"}:
+            return [item for item in warnings if item not in {"options_not_detected", "options_incomplete"} and not item.startswith("missing_options_")]
+        if options:
+            warnings = [item for item in warnings if item != "options_not_detected"]
         present = {item.key for item in options}
         missing = [key for key in ["A", "B", "C", "D"] if key not in present]
         warnings = [item for item in warnings if not item.startswith("missing_options_")]
-        if options and len(options) < 4:
+        keys = [item.key for item in options]
+        if options and (missing or len(keys) != len(present)):
             if "options_incomplete" not in warnings:
                 warnings.append("options_incomplete")
             if missing:
