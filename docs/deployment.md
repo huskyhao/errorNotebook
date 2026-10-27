@@ -90,6 +90,22 @@ docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --no-bui
 
 服务器配置将 AI 内存限制为 256MB，不适合与本地 PaddleOCR 覆盖文件叠加。对外仅开放所需的代理端口，业务服务和数据库保持内部访问。
 
+### 2 核 / 2 GiB：本地构建后传输
+
+服务器保留自己的 `.env`、`OCR_BACKEND=vision` 和 Qwen `VISION_*` 配置，不复制本机 AI 配置，也不叠加 `docker-compose.paddleocr.yml`。AI 镜像必须使用轻量 `base` target；Go、React 和 Python 镜像均在本地以服务器架构构建，服务器仅执行 `docker load` 与 `up --no-build --pull never`。
+
+```bash
+# 本机；release 替换成对应提交的短 SHA
+docker build --platform linux/amd64 --target base -t erro-notebook-ai-service:server-release ai-service
+docker build --platform linux/amd64 -t erro-notebook-backend:server-release backend
+docker build --platform linux/amd64 --build-arg REACT_APP_API_BASE_URL=/api/v1 -t erro-notebook-frontend:server-release frontend
+docker save -o server-release-images.tar erro-notebook-ai-service:server-release erro-notebook-backend:server-release erro-notebook-frontend:server-release
+```
+
+传输后先核对压缩包/镜像校验值，加载镜像，再将本次三个版本标签分别关联到 Compose 使用的 `latest`，沿用服务器现有 Compose 与环境文件启动。启动前备份数据库、上传文件和 Compose 配置；不要重建 MySQL 或删除持久化卷。更新后核对健康、题目/解析数量、原图与笔记接口，并确认 `ocrBackend=vision` 和原 Qwen 模型不变。
+
+服务器无需长期保存传输用镜像 tar 包。明确不保留镜像回退副本时，在新版本验收通过后删除本次传输包、已核实的旧镜像包和不再被容器使用的本项目旧版本/回滚镜像；数据库、上传和配置备份仍保留。不要用全局 `docker system prune` 或 `volume prune` 清理多业务服务器。
+
 ## 常见问题
 
 **首次启动较慢**：正在下载依赖或 OCR 模型。查看 AI 日志，等待健康检查就绪；后续启动会复用模型缓存。

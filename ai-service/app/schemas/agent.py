@@ -83,8 +83,8 @@ class ExplainAlternativeResult(BaseModel):
 
 class HintResult(BaseModel):
     hintLevel: Literal[1, 2, 3]
-    hint: str
-    nextQuestion: str
+    hint: str = Field(min_length=1)
+    nextQuestion: str = Field(min_length=1)
     revealsAnswer: bool
 
 

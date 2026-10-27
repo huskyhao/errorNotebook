@@ -13,6 +13,7 @@ import (
 
 	"erro-notebook/backend/internal/integrations/ai"
 	"erro-notebook/backend/internal/models"
+	"erro-notebook/backend/internal/repository"
 )
 
 // StartTaskWorkers starts database-backed workers. Jobs remain queued in the
@@ -116,14 +117,20 @@ func (s *QuestionService) processAnalysisJob(ctx context.Context, job *models.Jo
 	if existing, err := s.analysisRepo.GetByJobID(job.JobID); err != nil {
 		return err
 	} else if existing != nil {
-		question.AnalysisStatus = "completed"
-		_ = s.questionRepo.Update(question)
+		status := "completed"
+		if analysisIsStale(question, existing) {
+			status = "pending"
+		}
+		_ = s.questionRepo.UpdateFields(question.ID, map[string]any{"analysis_status": status})
 		_ = s.jobRepo.Update(markJobCompleted(job))
 		s.updateBatchItemByQuestion(job.QuestionID, "completed", "completed", "")
 		return nil
 	}
-	question.AnalysisStatus = "processing"
-	if err := s.questionRepo.Update(question); err != nil {
+	if err := s.questionRepo.Mutate(question.ID, func(current *models.Question, repo *repository.QuestionRepository) error {
+		current.AnalysisStatus = "processing"
+		question = current
+		return repo.Update(current)
+	}); err != nil {
 		return fmt.Errorf("mark analysis processing: %w", err)
 	}
 	job.ProcessingStage = "analysis"
@@ -138,6 +145,7 @@ func (s *QuestionService) processAnalysisJob(ctx context.Context, job *models.Jo
 	}
 	categoryCandidates := categoryNamesForAI(categories)
 	req := aiAnalyzeRequest(question, warnings, categoryCandidates, tagNames(tags))
+	sourceSurface := questionSurfaceFingerprint(question)
 	imagePath, cleanup, err := s.materializeQuestionImage(ctx, question)
 	if err != nil {
 		return err
@@ -167,26 +175,46 @@ func (s *QuestionService) processAnalysisJob(ctx context.Context, job *models.Jo
 	answer := resp.Analysis.Answer
 	jobID := job.JobID
 	snapshot, _ := json.Marshal(map[string]any{"categoryCandidates": categoryCandidates, "tagCandidates": tagNames(tags)})
-	if err := s.analysisRepo.Create(&models.Analysis{
-		QuestionID: question.ID, JobID: &jobID, Provider: "ai-service", Answer: &answer, ContentJSON: string(contentJSON),
-		SourceQuestionFingerprint: questionContentFingerprint(question), TaxonomyCandidateSnapshotJSON: string(snapshot), GeneratedAt: time.Now(),
+	changed := false
+	if err := s.questionRepo.Mutate(question.ID, func(current *models.Question, repo *repository.QuestionRepository) error {
+		changed = questionSurfaceFingerprint(current) != sourceSurface
+		fingerprint := sourceSurface
+		if !changed {
+			current.AnalysisStatus = resp.Status
+			if current.AnalysisStatus == "" {
+				current.AnalysisStatus = "completed"
+			}
+			if answer != "" {
+				current.CorrectAnswer = &answer
+			}
+			current.AnalysisStale = false
+			fingerprint = questionSurfaceFingerprint(current)
+		} else {
+			current.AnalysisStale = true
+			current.AnalysisStatus = "pending"
+		}
+		if err := repo.CreateAnalysis(&models.Analysis{
+			QuestionID: question.ID, JobID: &jobID, Provider: "ai-service", Answer: &answer, ContentJSON: string(contentJSON),
+			SourceQuestionFingerprint: questionContentFingerprint(question), SourceSurfaceFingerprint: fingerprint,
+			TaxonomyCandidateSnapshotJSON: string(snapshot), GeneratedAt: time.Now(),
+		}); err != nil {
+			return err
+		}
+		question = current
+		return repo.Update(current)
 	}); err != nil {
-		return fmt.Errorf("save analysis: %w", err)
-	}
-	question.AnalysisStatus = resp.Status
-	if question.AnalysisStatus == "" {
-		question.AnalysisStatus = "completed"
-	}
-	if answer != "" {
-		question.CorrectAnswer = &answer
-	}
-	if err := s.questionRepo.Update(question); err != nil {
 		return fmt.Errorf("save question analysis status: %w", err)
+	}
+	if changed {
+		job.ProcessingStage = "needs_review"
+		_ = s.jobRepo.Update(markJobNeedsReview(job))
+		s.updateBatchItemByQuestion(job.QuestionID, "needs_review", "needs_review", "题面已校准，请手动重新解析")
+		return nil
 	}
 	// AI taxonomy is the default when the question has no manual taxonomy yet.
 	// The user can still adjust it later from the detail panel; a manual choice
 	// is never overwritten by a later analysis.
-	if suggestion := resp.Analysis.TaxonomySuggestion; suggestion != nil &&
+	if suggestion := resp.Analysis.TaxonomySuggestion; !changed && suggestion != nil &&
 		(question.CategoryID == nil && len(question.Tags) == 0) &&
 		(suggestion.CategoryID != nil || len(suggestion.TagIDs) > 0) {
 		if err := s.questionRepo.ApplyTaxonomy(question.ID, suggestion.CategoryID, suggestion.TagIDs); err != nil {

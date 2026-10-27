@@ -60,6 +60,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&models.Analysis{},
 		&models.Job{},
 		&models.ChatMessage{},
+		&models.QuestionNote{},
 		&models.QuestionTag{},
 		&models.QuestionLearningState{},
 		&models.BatchImport{},
@@ -88,7 +89,7 @@ func AutoMigrate(db *gorm.DB) error {
 		"analyses", "jobs", "chat_messages", "question_learning_states",
 		"batch_imports", "batch_import_items",
 		"practice_sessions", "practice_session_questions",
-		"ai_proposals",
+		"ai_proposals", "question_notes",
 	}
 	for _, table := range tables {
 		sql := fmt.Sprintf("ALTER TABLE `%s` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", table)

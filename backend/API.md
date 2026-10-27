@@ -735,7 +735,33 @@ Python 侧动作契约、错误结构和 multipart 解析示例见 `ai-service/R
 
 评分建议包含 `suggestedScore`、`maxScore`、`criteriaResults`、`strengths`、`missingPoints`、`feedback`、`evidence`、`uncertainties`、`confidence` 和 `requiresHumanReview`。AI 不直接改变最终成绩、掌握度或错题统计；界面使用“AI 建议分数”，最终采用必须人工确认。
 
-## 11. 当前限制
+## 11. 校准、三级提示与单题笔记
+
+### 原图和解析有效性
+
+* `GET /api/v1/questions/{id}/image`：根据已保存的对象键流式返回原图。无原图或文件不可用为 404，非图片为 415，不接受客户端任意文件路径。
+* `PATCH /questions/{id}` 的题干、题型、答案、选项发生变化时，持久化并返回 `analysisStale=true`；保留原图与 `rawOcrText`，保存不调模型。
+* `GET /questions/{id}/analysis` 新增 `isStale`。新解析使用独立题面指纹；历史解析在人工校准后同样失效。当前题面重新解析成功后解除标记，正在处理的旧结果不能覆盖新题面和人工答案。
+
+### 三级提示
+
+`agent-actions` 的 `hint` 支持 `params: {"hintLevel":2,"previousHints":["前一级提示正文"]}`，级别为 1/2/3。返回 `hintLevel,hint,nextQuestion,revealsAnswer`。级别不符、泄露标记或命中直接答案检查时，在既有预算内修复；仍不满足则明确失败。前端只展示对应级别且 `completed`、`revealsAnswer=false` 的结果，失败不升级。动作调用使用现有较长 AI 超时配置。
+
+### 单题笔记
+
+统一使用 `{data: ...}` 包装，笔记内容最多 20000 字，原文快照最多 200000 字。
+
+| 方法与路径 | 请求与行为 |
+| --- | --- |
+| `GET /questions/{id}/notes` | 返回本题笔记数组，空数组表示没有笔记 |
+| `POST /questions/{id}/notes` | `{content,idempotencyKey,sourceKind:"personal"}`；同题同请求键返回同一笔记 |
+| `POST /questions/{id}/notes`（AI 摘录） | `{content,idempotencyKey,sourceKind:"ai",sourceMessageId}`；Go 从本题 assistant 消息保存原文。无持久化消息 ID 的动作/解析摘要提供 `sourceSnapshot,sourceLabel` |
+| `PATCH /questions/{id}/notes/{noteId}` | `{content,version}`；只改内容，版本递增，保留来源 |
+| `DELETE /questions/{id}/notes/{noteId}?version=2` | 删除对应题目、笔记和版本的单条记录 |
+
+返回字段：`id,questionId,content,sourceKind,sourceMessageId?,sourceLabel?,sourceSnapshot?,version,createdAt,updatedAt`。内容/来源无效为 400，题目不存在为 404，编辑/删除记录不匹配或版本过期为 409，数据库失败为 500。新增失败保留原幂等键重试，版本冲突需刷新后重新编辑。笔记不发送给 Python。
+
+## 12. 当前限制
 
 * 当前为单实例模式，不提供注册、登录、账号恢复或多用户隔离。
 * PDF 导入、试卷拆题和批次校对接口已从 MVP 移除；当前稳定范围是图片导入和手动文本导入。

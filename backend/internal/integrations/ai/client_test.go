@@ -14,6 +14,14 @@ import (
 	"time"
 )
 
+func TestAgentFailureEnvelopePreservesRetryability(t *testing.T) {
+	err := formatRemoteError(503, []byte(`{"status":"failed","error":{"code":"PROVIDER_TIMEOUT","message":"模型请求超时，请重试","retryable":true}}`))
+	var remote *RemoteError
+	if !errors.As(err, &remote) || remote.Code != "PROVIDER_TIMEOUT" || !remote.Retryable {
+		t.Fatalf("lost structured agent failure: %v", err)
+	}
+}
+
 func TestOCRAndAnalysisCarryTraceHeaderMatchingPayload(t *testing.T) {
 	imagePath := filepath.Join(t.TempDir(), "question.png")
 	if err := os.WriteFile(imagePath, []byte("fixture-image"), 0600); err != nil {

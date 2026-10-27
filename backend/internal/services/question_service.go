@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"erro-notebook/backend/internal/models"
 	"erro-notebook/backend/internal/repository"
 	"erro-notebook/backend/internal/storage"
+	"gorm.io/gorm"
 )
 
 var ErrQuestionNotFound = errors.New("question not found")
@@ -119,6 +121,7 @@ type QuestionDetail struct {
 	UserAnswer          *string                 `json:"userAnswer,omitempty"`
 	OCRStatus           string                  `json:"ocrStatus"`
 	AnalysisStatus      string                  `json:"analysisStatus"`
+	AnalysisStale       bool                    `json:"analysisStale"`
 	SourceType          string                  `json:"sourceType"`
 	RawOCRText          *string                 `json:"rawOcrText,omitempty"`
 	StructureWarnings   []string                `json:"structureWarnings,omitempty"`
@@ -179,6 +182,7 @@ type AnalyzeQuestionResult struct {
 }
 
 type AnalysisDetail struct {
+	IsStale    bool           `json:"isStale"`
 	ID         int64          `json:"id"`
 	QuestionID int64          `json:"questionId"`
 	Provider   string         `json:"provider"`
@@ -490,79 +494,95 @@ func (s *QuestionService) ListQuestions(ctx context.Context, filters repository.
 }
 
 func (s *QuestionService) UpdateQuestion(ctx context.Context, id int64, input UpdateQuestionInput) (*QuestionDetail, error) {
-	question, err := s.questionRepo.GetByID(id)
+	err := s.questionRepo.Mutate(id, func(question *models.Question, repo *repository.QuestionRepository) error {
+		before := questionSurfaceFingerprint(question)
+		if input.Stem != nil {
+			question.Stem = strings.TrimSpace(*input.Stem)
+		}
+		if input.QuestionType != nil {
+			questionType := normalizeQuestionType(*input.QuestionType)
+			if !models.IsSupportedQuestionType(questionType) {
+				return fmt.Errorf("unsupported question type: %s", *input.QuestionType)
+			}
+			question.QuestionType = questionType
+		}
+		if input.CorrectAnswer != nil {
+			value := strings.TrimSpace(*input.CorrectAnswer)
+			question.CorrectAnswer = &value
+		}
+		categoryWasChanged := input.CategoryIDSet || input.CategoryID != nil
+		if categoryWasChanged {
+			if input.CategoryID != nil {
+				if s.categoryRepo != nil {
+					category, categoryErr := s.categoryRepo.GetByID(*input.CategoryID)
+					if categoryErr != nil {
+						return categoryErr
+					}
+					if category == nil || category.ParentID != nil {
+						return ErrInvalidCategory
+					}
+				}
+			}
+			question.CategoryID = input.CategoryID
+		}
+		if input.Options != nil {
+			question.Options = normalizeOptions(id, input.Options)
+			if err := repo.ReplaceOptions(id, question.Options); err != nil {
+				return err
+			}
+		}
+		if input.Stem != nil || input.QuestionType != nil || input.CorrectAnswer != nil || input.Options != nil {
+			optionsForQuality := question.Options
+			if input.Options != nil {
+				optionsForQuality = input.Options
+			}
+			question.ParseSource = "manual_corrected"
+			if strings.TrimSpace(question.Stem) != "" && question.OCRStatus == "failed" {
+				// Manual input resolves the question, not the historical failed OCR Job.
+				question.OCRStatus = "completed"
+				if question.AnalysisStatus == "queued" || question.AnalysisStatus == "" {
+					question.AnalysisStatus = "pending" // No analysis job was created after failed OCR.
+				}
+			}
+			// Keep code/math quality evidence even after manual calibration.
+			warnings := []string{}
+			for _, warning := range parseWarnings(question.StructureWarnings) {
+				if warning == "ocr_code_review_recommended" || warning == "ocr_math_layout_review_recommended" {
+					warnings = append(warnings, warning)
+				}
+				if models.RequiresOptions(question.QuestionType) && strings.HasPrefix(warning, "missing_options_") {
+					missing := strings.TrimPrefix(warning, "missing_options_")
+					for _, key := range missing {
+						found := false
+						for _, option := range question.Options {
+							if option.OptionKey == string(key) && option.Content != "" {
+								found = true
+							}
+						}
+						if !found {
+							warnings = append(warnings, "missing_options_"+string(key))
+						}
+					}
+				}
+			}
+			if hasObviousStructureIssue(question.QuestionType, optionsForQuality) {
+				warnings = append(warnings, "options_incomplete")
+			}
+			warningsJSON, _ := json.Marshal(warnings)
+			value := string(warningsJSON)
+			question.StructureWarnings = &value
+		}
+		if before != questionSurfaceFingerprint(question) {
+			question.AnalysisStale = true
+		}
+		return repo.Update(question)
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrQuestionNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	if question == nil {
-		return nil, ErrQuestionNotFound
-	}
-
-	if input.Stem != nil {
-		question.Stem = strings.TrimSpace(*input.Stem)
-	}
-	if input.QuestionType != nil {
-		questionType := normalizeQuestionType(*input.QuestionType)
-		if !models.IsSupportedQuestionType(questionType) {
-			return nil, fmt.Errorf("unsupported question type: %s", *input.QuestionType)
-		}
-		question.QuestionType = questionType
-	}
-	if input.CorrectAnswer != nil {
-		value := strings.TrimSpace(*input.CorrectAnswer)
-		question.CorrectAnswer = &value
-	}
-	categoryWasChanged := input.CategoryIDSet || input.CategoryID != nil
-	if categoryWasChanged {
-		if input.CategoryID != nil {
-			if s.categoryRepo != nil {
-				category, categoryErr := s.categoryRepo.GetByID(*input.CategoryID)
-				if categoryErr != nil {
-					return nil, categoryErr
-				}
-				if category == nil || category.ParentID != nil {
-					return nil, ErrInvalidCategory
-				}
-			}
-		}
-		question.CategoryID = input.CategoryID
-	}
-	if err := s.questionRepo.Update(question); err != nil {
-		return nil, err
-	}
-
-	if input.Options != nil {
-		if err := s.questionRepo.ReplaceOptions(id, normalizeOptions(id, input.Options)); err != nil {
-			return nil, err
-		}
-	}
-	if input.Stem != nil || input.QuestionType != nil || input.CorrectAnswer != nil || input.Options != nil {
-		optionsForQuality := question.Options
-		if input.Options != nil {
-			optionsForQuality = input.Options
-		}
-		question.ParseSource = "manual_corrected"
-		if strings.TrimSpace(question.Stem) != "" && question.OCRStatus == "failed" {
-			// Manual input resolves the question, not the historical failed OCR Job.
-			question.OCRStatus = "completed"
-			if question.AnalysisStatus == "queued" || question.AnalysisStatus == "" {
-				question.AnalysisStatus = "pending" // No analysis job was created after failed OCR.
-			}
-		}
-		if hasObviousStructureIssue(question.QuestionType, optionsForQuality) {
-			warningsJSON, _ := json.Marshal([]string{"options_incomplete"})
-			value := string(warningsJSON)
-			question.StructureWarnings = &value
-		} else {
-			warningsJSON, _ := json.Marshal([]string{})
-			value := string(warningsJSON)
-			question.StructureWarnings = &value
-		}
-		if err := s.questionRepo.Update(question); err != nil {
-			return nil, err
-		}
-	}
-
 	return s.GetQuestion(ctx, id)
 }
 
@@ -593,7 +613,7 @@ func (s *QuestionService) ToggleFavorite(ctx context.Context, id int64, isFavori
 		return nil, ErrQuestionNotFound
 	}
 	question.IsFavorited = isFavorited
-	if err := s.questionRepo.Update(question); err != nil {
+	if err := s.questionRepo.UpdateFields(id, map[string]any{"is_favorited": isFavorited}); err != nil {
 		return nil, err
 	}
 	return s.GetQuestion(ctx, id)
@@ -624,7 +644,7 @@ func (s *QuestionService) SubmitAnswer(ctx context.Context, id int64, input Subm
 
 	answer := strings.TrimSpace(input.UserAnswer)
 	question.UserAnswer = &answer
-	if err := s.questionRepo.Update(question); err != nil {
+	if err := s.questionRepo.UpdateFields(id, map[string]any{"user_answer": answer}); err != nil {
 		return nil, err
 	}
 
@@ -654,7 +674,7 @@ func (s *QuestionService) AnalyzeQuestion(ctx context.Context, id int64) (*Analy
 	}
 
 	question.AnalysisStatus = "queued"
-	if err := s.questionRepo.Update(question); err != nil {
+	if err := s.questionRepo.UpdateFields(id, map[string]any{"analysis_status": "queued"}); err != nil {
 		return nil, err
 	}
 
@@ -731,6 +751,7 @@ func (s *QuestionService) GetLatestAnalysis(ctx context.Context, questionID int6
 	}
 
 	return &AnalysisDetail{
+		IsStale:    analysisIsStale(question, analysis),
 		ID:         analysis.ID,
 		QuestionID: analysis.QuestionID,
 		Provider:   analysis.Provider,
@@ -807,7 +828,7 @@ func (s *QuestionService) GenerateLearningState(ctx context.Context, questionID 
 	}
 	analysis, _ := s.analysisRepo.GetLatestByQuestionID(questionID)
 	var analysisPayload *ai.AnalysisPayload
-	if analysis != nil {
+	if analysis != nil && !analysisIsStale(question, analysis) {
 		var payload ai.AnalysisPayload
 		if json.Unmarshal([]byte(analysis.ContentJSON), &payload) == nil {
 			analysisPayload = &payload
@@ -817,7 +838,11 @@ func (s *QuestionService) GenerateLearningState(ctx context.Context, questionID 
 	tagCandidates, _ := s.listTags(ctx)
 	conversation, _ := s.chatRepo.ListByQuestionID(questionID)
 	fingerprint := questionContentFingerprint(question)
-	resp, err := s.aiClient.AgentAction(ctx, ai.AgentActionRequest{
+	actionClient := s.aiClient
+	if s.aiClientAsync != nil {
+		actionClient = s.aiClientAsync
+	}
+	resp, err := actionClient.AgentAction(ctx, ai.AgentActionRequest{
 		TraceID: fmt.Sprintf("trace_agent_%d", time.Now().UnixNano()), QuestionID: questionID,
 		Action: "diagnose_mistake", Context: ai.AgentContext{
 			Question:        toAIStructuredQuestion(question, parseWarnings(question.StructureWarnings)),
@@ -914,7 +939,7 @@ func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, 
 	}
 	analysis, _ := s.analysisRepo.GetLatestByQuestionID(questionID)
 	var analysisPayload *ai.AnalysisPayload
-	if analysis != nil {
+	if analysis != nil && !analysisIsStale(question, analysis) {
 		var payload ai.AnalysisPayload
 		if json.Unmarshal([]byte(analysis.ContentJSON), &payload) == nil {
 			analysisPayload = &payload
@@ -924,7 +949,11 @@ func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, 
 	tags, _ := s.listTags(ctx)
 	messages, _ := s.chatRepo.ListByQuestionID(questionID)
 	fingerprint := questionContentFingerprint(question)
-	resp, err := s.aiClient.AgentAction(ctx, ai.AgentActionRequest{
+	actionClient := s.aiClient
+	if s.aiClientAsync != nil {
+		actionClient = s.aiClientAsync
+	}
+	resp, err := actionClient.AgentAction(ctx, ai.AgentActionRequest{
 		TraceID: fmt.Sprintf("trace_agent_%d", time.Now().UnixNano()), QuestionID: questionID, Action: action,
 		Context: ai.AgentContext{
 			Question: toAIStructuredQuestion(question, parseWarnings(question.StructureWarnings)),
@@ -1084,7 +1113,7 @@ func (s *QuestionService) CreateChatMessage(ctx context.Context, questionID int6
 	// Build AI chat request context
 	analysis, _ := s.analysisRepo.GetLatestByQuestionID(questionID)
 	var analysisPayload *ai.AnalysisPayload
-	if analysis != nil {
+	if analysis != nil && !analysisIsStale(question, analysis) {
 		var ap ai.AnalysisPayload
 		if err := json.Unmarshal([]byte(analysis.ContentJSON), &ap); err == nil {
 			analysisPayload = &ap
@@ -1332,6 +1361,7 @@ func toQuestionDetail(question *models.Question) *QuestionDetail {
 		UserAnswer:          question.UserAnswer,
 		OCRStatus:           question.OCRStatus,
 		AnalysisStatus:      question.AnalysisStatus,
+		AnalysisStale:       question.AnalysisStale,
 		SourceType:          question.SourceType,
 		RawOCRText:          question.RawOCRText,
 		StructureWarnings:   warnings,
@@ -1518,6 +1548,36 @@ func questionContentFingerprint(question *models.Question) string {
 	return fmt.Sprintf("sha256:%x", digest[:])
 }
 
+// Surface identity excludes answer attempts and database option IDs.
+func questionSurfaceFingerprint(question *models.Question) string {
+	type option struct {
+		Key, Content string
+		Order        int
+	}
+	options := make([]option, 0, len(question.Options))
+	for _, item := range question.Options {
+		options = append(options, option{item.OptionKey, item.Content, item.SortOrder})
+	}
+	sort.Slice(options, func(i, j int) bool {
+		if options[i].Order != options[j].Order {
+			return options[i].Order < options[j].Order
+		}
+		return options[i].Key < options[j].Key
+	})
+	data, _ := json.Marshal(struct {
+		Stem, Type, Answer string
+		Options            []option
+	}{question.Stem, question.QuestionType, derefString(question.CorrectAnswer), options})
+	digest := sha256.Sum256(data)
+	return fmt.Sprintf("sha256:%x", digest[:])
+}
+
+func analysisIsStale(question *models.Question, analysis *models.Analysis) bool {
+	return question.AnalysisStale ||
+		(analysis.SourceSurfaceFingerprint == "" && question.ParseSource == "manual_corrected") ||
+		(analysis.SourceSurfaceFingerprint != "" && analysis.SourceSurfaceFingerprint != questionSurfaceFingerprint(question))
+}
+
 // truncateRunes safely truncates a string to max runes without splitting multi-byte characters.
 func truncateRunes(s string, max int) string {
 	runes := []rune(s)
@@ -1600,7 +1660,29 @@ func hasObviousStructureIssue(questionType string, options []models.QuestionOpti
 	if !models.RequiresOptions(questionType) {
 		return false
 	}
-	return len(options) == 0
+	if len(options) == 0 {
+		return true
+	}
+	keys := make(map[string]bool)
+	maxKey := byte('A')
+	for _, option := range options {
+		key := strings.TrimSpace(option.OptionKey)
+		if key == "" || strings.TrimSpace(option.Content) == "" || keys[key] {
+			return true
+		}
+		keys[key] = true
+		if len(key) == 1 && key[0] >= 'A' && key[0] <= 'Z' && key[0] > maxKey {
+			maxKey = key[0]
+		}
+	}
+	if questionType != models.QuestionTypeTrueFalse {
+		for key := byte('A'); key <= maxKey; key++ {
+			if !keys[string(key)] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func toLearningStateDetail(state *models.QuestionLearningState) *LearningStateDetail {

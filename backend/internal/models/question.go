@@ -13,6 +13,7 @@ type Question struct {
 	UserAnswer          *string          `gorm:"type:text" json:"userAnswer,omitempty"`
 	OCRStatus           string           `gorm:"column:ocr_status;type:varchar(64);not null;default:'uploaded'" json:"ocrStatus"`
 	AnalysisStatus      string           `gorm:"column:analysis_status;type:varchar(64);not null;default:'queued'" json:"analysisStatus"`
+	AnalysisStale       bool             `gorm:"not null;default:false" json:"analysisStale"`
 	SourceType          string           `gorm:"type:varchar(64);not null" json:"sourceType"`
 	RawOCRText          *string          `gorm:"column:raw_ocr_text;type:longtext" json:"rawOcrText,omitempty"`
 	StructureWarnings   *string          `gorm:"column:structure_warnings;type:json" json:"-"`

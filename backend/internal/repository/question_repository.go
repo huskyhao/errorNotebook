@@ -6,6 +6,7 @@ import (
 
 	"erro-notebook/backend/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrTagNotFound = errors.New("one or more tag ids do not exist")
@@ -16,6 +17,21 @@ type QuestionRepository struct {
 
 func NewQuestionRepository(db *gorm.DB) *QuestionRepository {
 	return &QuestionRepository{db: db}
+}
+
+// Mutate serializes edits and analysis completion on the same question.
+func (r *QuestionRepository) Mutate(id int64, fn func(*models.Question, *QuestionRepository) error) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		var question models.Question
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Options").Preload("Assets").Preload("Tags").Preload("Category").First(&question, id).Error; err != nil {
+			return err
+		}
+		return fn(&question, NewQuestionRepository(tx))
+	})
+}
+
+func (r *QuestionRepository) CreateAnalysis(analysis *models.Analysis) error {
+	return r.db.Create(analysis).Error
 }
 
 func (r *QuestionRepository) Create(question *models.Question) error {
@@ -93,8 +109,19 @@ func (r *QuestionRepository) Update(question *models.Question) error {
 	return nil
 }
 
+func (r *QuestionRepository) UpdateFields(id int64, fields map[string]any) error {
+	return r.db.Model(&models.Question{}).Where("id = ?", id).Updates(fields).Error
+}
+
 func (r *QuestionRepository) Delete(id int64) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		var question models.Question
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&question, id).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("question_id = ?", id).Delete(&models.QuestionNote{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("question_id = ?", id).Delete(&models.QuestionOption{}).Error; err != nil {
 			return fmt.Errorf("delete question options: %w", err)
 		}

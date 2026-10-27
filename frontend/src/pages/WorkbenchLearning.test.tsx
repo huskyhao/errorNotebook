@@ -1,0 +1,115 @@
+import React from 'react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import QuestionWorkbenchPage from './QuestionWorkbenchPage';
+import { requestJson } from '../utils';
+import type { QuestionItem } from '../types';
+jest.mock('../utils', () => ({ ...jest.requireActual('../utils'), requestJson: jest.fn() }));
+const request = requestJson as jest.Mock;
+let items: QuestionItem[];
+let hint: jest.Mock;
+beforeEach(() => {
+  request.mockReset();
+  hint = jest.fn(async (level: number) => ({ status: 'completed', result: { hintLevel: level, hint: `真实响应隔离样本${level}`, nextQuestion: '你准备怎样做？', revealsAnswer: false } }));
+  items = [1, 2].map(id => ({ id, stem: `测试题${id}`, sourceType: 'image', imagePath: `question/${id}.png`, questionType: 'single_choice', isFavorited: false, ocrStatus: 'completed', analysisStatus: 'completed', correctAnswer: 'A', rawOcrText: '原文内含最终答案', structureWarnings: ['missing_options_C', 'ocr_code_review_recommended', 'ocr_math_layout_review_recommended'], options: [{ key: 'A', content: '条件甲' }, { key: 'B', content: '条件乙' }] }));
+  request.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path === '/questions') return items;
+    if (path === '/categories/tree') return { categories: [], uncategorized: 2 };
+    if (path === '/tags') return [];
+    const match = path.match(/^\/questions\/(\d+)(?:\/(.+))?$/);
+    if (!match) throw new Error(path);
+    const id = Number(match[1]);
+    if (match[2] === 'agent-actions') return hint(JSON.parse(String(init?.body)).params.hintLevel, id);
+    if (match[2] === 'analysis') return { id: id + 5, questionId: id, provider: 'offline', isStale: items[id - 1].analysisStale, createdAt: '', content: { answer: '最终答案', summary: '最终结论', steps: ['暴露步骤'] } };
+    if (match[2] === 'chat') return [{ id: id + 10, questionId: id, role: 'assistant', message: '历史回答包含答案', createdAt: '2026-10-27' }];
+    if (init?.method === 'PATCH') items[id - 1] = { ...items[id - 1], ...JSON.parse(String(init.body)), analysisStale: true };
+    return items[id - 1];
+  });
+});
+async function open() {
+  render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><QuestionWorkbenchPage /></MemoryRouter>);
+  await waitFor(() => expect(screen.queryByText('加载中')).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole('button', { name: /全部题目/ }));
+  await screen.findByRole('button', { name: /测试题1/ });
+  fireEvent.click(screen.getByRole('button', { name: /测试题1/ }));
+  await screen.findByText('历史回答包含答案');
+}
+test('three hint levels, same-level retry, cross-column concealment and explicit reveal', async () => {
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: '分级提示' }));
+  await screen.findByText('真实响应隔离样本1');
+  for (const text of ['最终答案', '最终结论', '历史回答包含答案', '暴露步骤', '原文内含最终答案']) expect(screen.queryByText(text)).not.toBeInTheDocument();
+  hint.mockRejectedValueOnce(new Error('提示服务失败'));
+  fireEvent.click(screen.getByRole('button', { name: '继续提示' }));
+  await screen.findByText('提示服务失败');
+  fireEvent.click(screen.getByRole('button', { name: '重试当前提示' }));
+  await screen.findByText('真实响应隔离样本2');
+  fireEvent.click(screen.getByRole('button', { name: '继续提示' }));
+  await screen.findByText('真实响应隔离样本3');
+  expect(hint.mock.calls.map(call => call[0])).toEqual([1, 2, 2, 3]);
+  fireEvent.click(screen.getByRole('button', { name: '返回作答' }));
+  expect(screen.queryByText('最终答案')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '查看完整解析' }));
+  expect(screen.getByText('最终答案')).toBeInTheDocument();
+  expect(screen.getByText('历史回答包含答案')).toBeInTheDocument();
+});
+test('in-flight hint stays with its question and reopens without skipping a level', async () => {
+  await open();
+  let resolve!: (value: unknown) => void;
+  hint.mockReturnValueOnce(new Promise(yes => { resolve = yes; }));
+  fireEvent.click(screen.getByRole('button', { name: '分级提示' }));
+  fireEvent.click(screen.getByRole('button', { name: /测试题2/ }));
+  await screen.findByRole('heading', { name: '测试题2' });
+  await act(async () => resolve({ status: 'completed', result: { hintLevel: 1, hint: '仅属于题一', nextQuestion: '下一步？', revealsAnswer: false } }));
+  expect(screen.queryByText('仅属于题一')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '分级提示' }));
+  await screen.findByText('真实响应隔离样本1');
+  fireEvent.click(screen.getByRole('button', { name: /测试题1/ }));
+  await screen.findByText('仅属于题一');
+  expect(screen.queryByText('真实响应隔离样本1')).not.toBeInTheDocument();
+  expect(hint.mock.calls.map(call => call[0])).toEqual([1, 1]);
+});
+test('a hint marked as revealing the answer is hidden and retry stays at level one', async () => {
+  await open();
+  hint.mockResolvedValueOnce({ status: 'needs_review', result: { hintLevel: 1, hint: '不应显示的最终答案', nextQuestion: '检查？', revealsAnswer: true } });
+  fireEvent.click(screen.getByRole('button', { name: '分级提示' }));
+  await screen.findByRole('button', { name: '重试当前提示' });
+  expect(screen.queryByText('不应显示的最终答案')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '重试当前提示' }));
+  await screen.findByText('真实响应隔离样本1');
+  expect(hint.mock.calls.map(call => call[0])).toEqual([1, 1]);
+});
+test('image calibration zoom, quality evidence, list/detail consistency and stale analysis without model call', async () => {
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+  const dialog = within(screen.getByRole('dialog', { name: '原图对照校准' }));
+  expect(dialog.getByText(/选项可能缺失/)).toHaveTextContent('代码字符');
+  expect(dialog.getByText(/公式和上下标/)).toBeInTheDocument();
+  fireEvent.click(dialog.getByRole('button', { name: '放大原图' }));
+  expect(dialog.getByText('125%')).toBeInTheDocument();
+  fireEvent.click(dialog.getByRole('button', { name: '恢复比例' }));
+  expect(dialog.getByText('100%')).toBeInTheDocument();
+  fireEvent.change(dialog.getByLabelText('题干'), { target: { value: '校准后题干' } });
+  fireEvent.click(dialog.getByRole('button', { name: '保存校准' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  expect(screen.getByRole('heading', { name: '校准后题干' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /校准后题干/ })).toBeInTheDocument();
+  expect(screen.getByText(/尚未基于当前题面更新/)).toBeInTheDocument();
+  expect(hint).not.toHaveBeenCalled();
+  expect(request.mock.calls.some(call => call[0].endsWith('/analyze'))).toBe(false);
+});
+
+test('failed calibration keeps the draft and offers an inline error before retry', async () => {
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+  const dialog = within(screen.getByRole('dialog', { name: '原图对照校准' }));
+  fireEvent.change(dialog.getByLabelText('题干'), { target: { value: '失败后保留的草稿' } });
+  request.mockRejectedValueOnce(new Error('校准保存失败，请重试'));
+  fireEvent.click(dialog.getByRole('button', { name: '保存校准' }));
+  await waitFor(() => expect(dialog.getByRole('alert')).toHaveTextContent('校准保存失败，请重试'));
+  expect(dialog.getByLabelText('题干')).toHaveValue('失败后保留的草稿');
+  expect(dialog.getByRole('button', { name: '保存校准' })).toBeEnabled();
+  fireEvent.click(dialog.getByRole('button', { name: '保存校准' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  expect(screen.getByRole('heading', { name: '失败后保留的草稿' })).toBeInTheDocument();
+});

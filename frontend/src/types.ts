@@ -26,6 +26,8 @@ export type QuestionItem = {
   userAnswer?: string | null;
   ocrStatus: string;
   analysisStatus: string;
+  analysisStale?: boolean;
+  imagePath?: string | null;
   sourceType: string;
   rawOcrText?: string | null;
   structureWarnings?: string[];
@@ -52,6 +54,7 @@ export type TagItem = {
 };
 
 export type AnalysisItem = {
+  isStale?: boolean;
   id: number;
   questionId: number;
   provider: string;
@@ -81,7 +84,19 @@ export type AnalysisItem = {
   generatedAt?: string;
 };
 
+export type QuestionNote = {
+  id: number; questionId: number; content: string; version: number;
+  sourceKind: 'personal' | 'ai'; sourceMessageId?: number;
+  sourceLabel?: string; sourceSnapshot?: string; createdAt: string; updatedAt: string;
+};
+
+export type HintSession = {
+  active: boolean; hints: Array<{ level: number; text: string; nextQuestion: string }>;
+  pending?: boolean; error?: string;
+};
+
 export type ChatMessage = {
+  synthetic?: boolean;
   id: number;
   questionId: number;
   role: 'user' | 'assistant' | 'system';

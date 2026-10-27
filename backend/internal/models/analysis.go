@@ -10,6 +10,7 @@ type Analysis struct {
 	Answer                        *string   `gorm:"type:text" json:"answer,omitempty"`
 	ContentJSON                   string    `gorm:"column:content_json;type:json;not null" json:"contentJson"`
 	SourceQuestionFingerprint     string    `gorm:"column:source_question_fingerprint;type:varchar(128)" json:"sourceQuestionFingerprint,omitempty"`
+	SourceSurfaceFingerprint      string    `gorm:"type:varchar(128)" json:"sourceSurfaceFingerprint,omitempty"`
 	TaxonomyCandidateSnapshotJSON string    `gorm:"column:taxonomy_candidate_snapshot_json;type:json" json:"-"`
 	GeneratedAt                   time.Time `gorm:"column:generated_at" json:"generatedAt"`
 	CreatedAt                     time.Time `json:"createdAt"`

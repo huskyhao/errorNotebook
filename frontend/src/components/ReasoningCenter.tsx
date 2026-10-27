@@ -1,6 +1,6 @@
 import React, { useRef } from 'react';
 import { formatTime } from '../utils';
-import type { QuestionItem, AnalysisItem, ChatMessage, PromptAction, AgentActionName } from '../types';
+import type { QuestionItem, AnalysisItem, ChatMessage, PromptAction, AgentActionName, HintSession } from '../types';
 import MarkdownRenderer from './MarkdownRenderer';
 import aiAvatar from '../assets/line-husky-nobackground.png';
 import {
@@ -22,6 +22,11 @@ const promptActions: PromptAction[] = [
 ];
 
 interface ReasoningCenterProps {
+  hintSession?: HintSession;
+  onHint?: () => void;
+  onReturnToAnswer?: () => void;
+  onRevealAnalysis?: () => void;
+  onSaveExcerpt?: (message: ChatMessage) => void;
   question: QuestionItem | null;
   analysis: AnalysisItem | null;
   messages: ChatMessage[];
@@ -45,6 +50,11 @@ interface ReasoningCenterProps {
 }
 
 export default function ReasoningCenter({
+  hintSession,
+  onHint,
+  onReturnToAnswer,
+  onRevealAnalysis,
+  onSaveExcerpt,
   question,
   analysis,
   messages,
@@ -87,7 +97,7 @@ export default function ReasoningCenter({
       return;
     }
     if (action.key === 'hint') {
-      onAgentAction('hint', { hintLevel: 1 });
+      if (onHint) onHint(); else onAgentAction('hint', { hintLevel: 1 });
       return;
     }
     if (action.key === 'similar') {
@@ -111,7 +121,19 @@ export default function ReasoningCenter({
 
         <div className="conversation-scroll">
           <div className="conversation-stack">
-            {analysis ? (
+            {hintSession?.active ? <article className="hint-card" aria-label="分级提示">
+              <h3>分级提示 · {hintSession.hints.length}/3</h3>
+              <p className="section-meta">答案、解析、历史对话及笔记已收起。可逐级思考，或主动查看完整解析。</p>
+              {hintSession.hints.map(hint => <section key={hint.level}><h4>第 {hint.level} 级 · {['知识点与方向', '关键推导与步骤', '具体引导'][hint.level - 1]}</h4><MarkdownRenderer content={hint.text} /><p>{hint.nextQuestion}</p></section>)}
+              {hintSession.pending ? <p role="status">正在获取第 {hintSession.hints.length + 1} 级提示…</p> : null}
+              {hintSession.error ? <p role="alert">{hintSession.error}</p> : null}
+              <div className="note-actions">
+                {hintSession.hints.length < 3 ? <button type="button" className="filled-button" disabled={hintSession.pending} onClick={onHint}>{hintSession.error ? '重试当前提示' : '继续提示'}</button> : <span>三级提示已完成，试着完成最后一步。</span>}
+                <button type="button" className="text-button" onClick={onReturnToAnswer}>返回作答</button>
+                <button type="button" className="text-button" onClick={onRevealAnalysis}>查看完整解析</button>
+              </div>
+            </article> : null}
+            {!hintSession?.active && analysis ? (
               <article className="analysis-card">
                 <div className="analysis-card-header">
                   <div className="analysis-card-title">
@@ -121,6 +143,7 @@ export default function ReasoningCenter({
                   <span className="analysis-card-time">{formatTime(analysis.createdAt)}</span>
                 </div>
                 <div className="analysis-card-copy">
+                  {analysis.isStale || question?.analysisStale ? <p className="structure-warning-panel">历史解析：题面已校准，需重新解析后确认结论。</p> : null}
                   <strong>答案：</strong>
                   <div className="analysis-answer-content">
                     <MarkdownRenderer content={analysis.content.answer || analysis.answer || '暂无'} />
@@ -152,25 +175,25 @@ export default function ReasoningCenter({
                 </div>
               </article>
             ) : null}
-            {question && !analysis && question.ocrStatus === 'failed' ? (
+            {!hintSession?.active && question && !analysis && question.ocrStatus === 'failed' ? (
               <article className="analysis-card" role="alert">
                 <div className="analysis-card-title">识别失败</div>
                 <p>重试识别或编辑校准</p>
               </article>
             ) : null}
-            {question && !analysis && manualAnalysisPending ? (
+            {!hintSession?.active && question && !analysis && manualAnalysisPending ? (
               <article className="analysis-card" role="status">
                 <div className="analysis-card-title">待解析</div>
                 <button className="text-button" type="button" onClick={onReanalyze} disabled={reanalyzing}>生成解析</button>
               </article>
             ) : null}
-            {question && !analysis && !manualAnalysisPending && question.ocrStatus !== 'failed' && ['queued', 'processing', 'pending'].includes(question.analysisStatus) ? (
+            {!hintSession?.active && question && !analysis && !manualAnalysisPending && question.ocrStatus !== 'failed' && ['queued', 'processing', 'pending'].includes(question.analysisStatus) ? (
               <article className="analysis-card analysis-card--pending" role="status">
                 <div className="analysis-card-title"><SparkleIcon size={18} /><span>{waitingForOCR ? '识别中' : '解析中'}</span></div>
               </article>
             ) : null}
 
-            {messages.map((message) =>
+            {(!hintSession?.active ? messages.filter(message => message.questionId === question?.id) : []).map((message) =>
               message.role === 'user' ? (
                 <div key={message.id} className={`user-message${message.clientStatus === 'failed' ? ' is-failed' : ''}`}>
                   <div className="user-bubble">{message.message}</div>
@@ -210,11 +233,12 @@ export default function ReasoningCenter({
                   </div>
                   <div className="message-meta">
                     <span className="section-meta">{formatTime(message.createdAt)}</span>
+                    {message.role === 'assistant' && !message.clientStatus && onSaveExcerpt ? <button type="button" className="text-button" onClick={() => onSaveExcerpt(message)}>存为本题笔记</button> : null}
                   </div>
                 </div>
               ),
             )}
-            {activeProposalId ? (
+            {!hintSession?.active && activeProposalId ? (
               <div className="taxonomy-suggestion" aria-label="AI 候选确认">
                 <span>候选已保存，确认后才会进入题库</span>
                 <button className="text-button is-highlight" type="button" onClick={onConfirmProposal}>确认保存</button>
@@ -232,14 +256,14 @@ export default function ReasoningCenter({
                 className="chip"
                 type="button"
                 onClick={() => applyPromptAction(action)}
-                disabled={agentActionPending || (action.key === 'summarize_mistake' && generatingLearning)}
+                disabled={!question || agentActionPending || (hintSession?.active && action.key !== 'hint') || (action.key === 'summarize_mistake' && generatingLearning)}
               >
                 {action.icon}
                 <span>{agentActionPending && action.key !== 'summarize_mistake' ? '执行中...' : action.key === 'summarize_mistake' && generatingLearning ? '归纳中...' : action.label}</span>
               </button>
             ))}
           </div>
-          <div className="composer-card">
+          {!hintSession?.active ? <div className="composer-card">
             <input
               ref={fileInputRef}
               className="sr-only"
@@ -292,7 +316,7 @@ export default function ReasoningCenter({
                 <ArrowUpRightIcon size={12} />
               </button>
             </div>
-          </div>
+          </div> : null}
         </footer>
       </div>
     </section>

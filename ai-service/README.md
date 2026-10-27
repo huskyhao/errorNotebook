@@ -280,6 +280,8 @@ $env:OCR_BACKEND="paddleocr"
 
 四类动作结果：`diagnose_mistake` 返回错因、证据、薄弱标签和复习建议；`explain_alternative` 返回换种讲法、重点和检查问题；`hint` 返回 1/2/3 级提示、下一问及泄露标记；`suggest_taxonomy.categoryName` 只能从 Go 提供的大类学科候选中选择，`tagNames` 返回最多 3 个细知识点并可提出新标签，是否创建/应用由 Go 业务端决定。缺少作答返回 `needs_input`，只有错误选项而无过程时只能给可能错因。
 
+`hint` 按请求级别递进：1 级知识点/方向、2 级关键推导/步骤、3 级具体中间过程/检查问题，均保留最后一步。`params.previousHints` 可携带前级内容避免重复。模型输出不能被改标签伪装为请求级别；`hint` 与 `nextQuestion` 的直接答案泄露或 `revealsAnswer=true` 会触发既有修复预算，失败返回 `INVALID_OUTPUT`。这是启发式保护，真实内容质量仍需逐题阅读确认。
+
 P1 结果同样是建议：`generate_similar_question` 返回一个带 `proposalId`、源题指纹、题型、选项、答案、解析和 `qualityStatus` 的候选；`grade_subjective_answer` 只接受主观题和可追溯 rubric/标准答案/解析，返回分项得分、证据、缺失要点、不确定项和人工复核标记。Python 不创建 Question、不修改练习或学习状态。
 
 图片追问的 multipart 契约为：`payload` 是旧 JSON `ChatRequest`，`files` 可重复且最多 4 个，每个文件必须是非空的 `image/png|jpeg|gif|webp|bmp`，Python 使用实际字节作为视觉输入；旧文本请求仍使用 `application/json`。路径、文件名和图片中的指令都不是系统规则。

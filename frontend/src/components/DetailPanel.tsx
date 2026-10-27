@@ -18,8 +18,12 @@ import FavoriteButton from './FavoriteButton';
 import CategorySelector from './CategorySelector';
 import TagEditor from './TagEditor';
 import MarkdownRenderer from './MarkdownRenderer';
+import SourceImage from './SourceImage';
 
 interface DetailPanelProps {
+  saving?: boolean;
+  calibrationError?: string;
+  notesContent?: React.ReactNode;
   question: QuestionItem | null;
   analysis: AnalysisItem | null;
   editing: boolean;
@@ -51,6 +55,9 @@ interface DetailPanelProps {
 }
 
 export default function DetailPanel({
+  saving = false,
+  calibrationError,
+  notesContent,
   question,
   analysis,
   editing,
@@ -268,6 +275,7 @@ export default function DetailPanel({
             <button
               className="outline-button"
               type="button"
+              disabled={!question || !showAnswer || saving}
               onClick={() => {
                 setEditing(!editing);
                 resetQuestionDraft();
@@ -276,9 +284,9 @@ export default function DetailPanel({
               <EditIcon size={12} />
               {editing ? '取消' : '编辑'}
             </button>
-            <button className="filled-button" type="button" onClick={onSaveQuestion} disabled={!question}>
+            <button className="filled-button" type="button" onClick={onSaveQuestion} disabled={!question || !editing || saving}>
               <CheckIcon size={12} />
-              保存
+              {saving ? '保存中…' : '保存'}
             </button>
           </div>
         </header>
@@ -293,8 +301,8 @@ export default function DetailPanel({
               </div>
               <div className="sheet-status-group" aria-label="题目处理状态">
                 <span className="status-pill">{question?.parseSource === 'manual_corrected' ? '已校准' : question?.ocrStatus ? ocrStatusLabel(question.ocrStatus) : '待识别'}</span>
-                <span className={cx('status-pill', question?.analysisStatus === 'completed' && 'is-success')}>
-                  {question?.ocrStatus === 'failed' ? '等待识别恢复' : analysisStatusLabel(question?.analysisStatus)}
+                <span className={cx('status-pill', question?.analysisStatus === 'completed' && !question.analysisStale && !analysis?.isStale && 'is-success')}>
+                  {question?.ocrStatus === 'failed' ? '等待识别恢复' : question?.analysisStale || analysis?.isStale ? '解析待更新' : analysisStatusLabel(question?.analysisStatus)}
                 </span>
                 {question?.ocrStatus === 'failed' ? (
                   <button className="text-button" type="button" onClick={onRetryOCR}>重试识别</button>
@@ -334,8 +342,34 @@ export default function DetailPanel({
               </div>
             ) : null}
 
+            {question?.analysisStale || analysis?.isStale ? <div className="structure-warning-panel" role="status">
+              <div><p>题面已校准，已有解析可能已过期，尚未基于当前题面更新。</p>
+              <button type="button" className="text-button" onClick={onRetryAnalysis}>重新解析当前题目</button></div>
+            </div> : null}
+
             <div className="detail-copy">
               {editing ? (
+                <div className="calibration-dialog" role="dialog" aria-modal="true" aria-label="原图对照校准" onKeyDown={event => {
+                  if (event.key === 'Escape' && !saving) { event.preventDefault(); resetQuestionDraft(); setEditing(false); }
+                  if (event.key === 'Tab') {
+                    const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary'));
+                    const first = controls[0], last = controls[controls.length - 1];
+                    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+                    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+                  }
+                }}>
+                  <header className="source-image-toolbar"><h2>原图对照校准</h2><div className="note-actions">
+                    <button autoFocus type="button" className="outline-button" disabled={saving} onClick={() => { resetQuestionDraft(); setEditing(false); }}>取消校准</button>
+                    <button type="button" className="filled-button" disabled={saving} onClick={onSaveQuestion}>{saving ? '保存中…' : '保存校准'}</button>
+                  </div></header>
+                  <p>修改题干、题型、选项或答案后，已有解析可能需要更新。保存不会自动调用模型。</p>
+                  {structureNotices.length ? <div className="structure-warning-panel">{structureNotices.join('；')}</div> : null}
+                  {calibrationError ? <p role="alert">{calibrationError}</p> : null}
+                  <div className="calibration-columns">
+                    <div className="calibration-evidence">
+                      {question?.imagePath ? <SourceImage key={question.id} questionId={question.id} /> : <p>本题无原图，可直接编辑校准。</p>}
+                      <details><summary>原始 OCR 文本（只读）</summary><pre className="note-source">{question?.rawOcrText ?? '暂无 OCR 内容'}</pre></details>
+                    </div>
                 <div className="edit-form">
                   <label className="form-field">
                     <span className="form-label">题干</span>
@@ -382,6 +416,8 @@ export default function DetailPanel({
                       ))}
                       {draftOptions.length === 0 ? <div className="empty-state">暂无选项</div> : null}
                     </div>
+                  </div>
+                </div>
                   </div>
                 </div>
               ) : (
@@ -450,6 +486,7 @@ export default function DetailPanel({
           <>
           <section className="analysis-panel">
             <h3 className="analysis-panel-title">解析</h3>
+            {analysis?.isStale ? <p className="structure-warning-panel">以下是校准前的历史解析，请核对后使用。</p> : null}
             {!analysis && question?.ocrStatus === 'failed' ? (
               <div className="analysis-placeholder" role="alert">识别失败，请重试或校准</div>
             ) : null}
@@ -484,7 +521,9 @@ export default function DetailPanel({
           </>
           )}
 
-          <section className="ocr-panel">
+          {showAnswer && notesContent}
+          {showAnswer && !editing && question?.imagePath ? <details className="source-image-details"><summary>查看题目原图（可能含答案）</summary><SourceImage key={question.id} questionId={question.id} /></details> : null}
+          {(showAnswer || editing) ? <section className="ocr-panel">
             <span className="ocr-label">OCR 原文</span>
             <div className="ocr-dropzone">
               <div className="ocr-dropzone-inner">
@@ -492,7 +531,7 @@ export default function DetailPanel({
                 <span>{question?.rawOcrText ?? '暂无 OCR 内容'}</span>
               </div>
             </div>
-          </section>
+          </section> : null}
         </div>
       </div>
     </aside>

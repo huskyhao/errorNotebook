@@ -477,6 +477,14 @@ func (c *Client) doJSON(req *http.Request, target any) error {
 func formatRemoteError(statusCode int, body []byte) error {
 	var envelope struct {
 		Detail json.RawMessage `json:"detail"`
+		Error  *struct {
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) == nil && envelope.Error != nil && envelope.Error.Code != "" && envelope.Error.Message != "" {
+		return &RemoteError{StatusCode: statusCode, Code: envelope.Error.Code, Message: envelope.Error.Message, Retryable: envelope.Error.Retryable}
 	}
 	if err := json.Unmarshal(body, &envelope); err == nil && len(envelope.Detail) > 0 {
 		var detail struct {

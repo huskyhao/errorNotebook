@@ -2,6 +2,10 @@ import type { ApiEnvelope, ApiError, QuestionItem, AnalysisItem, ChatMessage } f
 
 export const API_BASE = process.env.REACT_APP_API_BASE_URL ?? 'http://localhost:8080/api/v1';
 
+export function newRequestId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export function cx(...values: Array<string | false | null | undefined>): string {
   return values.filter(Boolean).join(' ');
 }
@@ -108,6 +112,7 @@ export function buildConversation(question: QuestionItem | null, analysis: Analy
       questionId: question.id,
       role: 'assistant',
       message: analysis.content.summary,
+      synthetic: true,
       createdAt: analysis.createdAt,
     });
   }

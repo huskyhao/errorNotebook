@@ -1,5 +1,24 @@
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap');
 
+.source-image { margin: 14px 0; border: 1px solid var(--color-border-soft); border-radius: 8px; overflow: hidden; }
+.source-image-toolbar, .note-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px; }
+.source-image-toolbar strong { margin-right: auto; }
+.source-image-viewport { max-height: 320px; min-height: 100px; overflow: auto; background: #101014; }
+.source-image-viewport img { display: block; height: auto; }
+.source-image-details, .notes-entry { margin: 16px 0; }
+.question-notes { margin-top: 12px; padding: 12px; background: var(--color-surface-low); border-radius: 8px; }
+.note-card { margin: 12px 0; padding: 12px 0; border-bottom: 1px solid var(--color-border-soft); overflow-wrap: anywhere; }
+.note-source { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.hint-card { border: 1px solid var(--color-border); border-radius: 12px; padding: 20px; background: var(--color-surface-low); }
+.hint-card h4 { color: var(--color-text-secondary); }
+.calibration-dialog { position: fixed; z-index: 100; inset: 70px 4vw 30px; padding: 20px; background: var(--color-background); border: 1px solid var(--color-border); border-radius: 12px; box-shadow: 0 0 0 100vmax #0009; display: flex; flex-direction: column; }
+.calibration-dialog > header { justify-content: space-between; padding: 0; }
+.calibration-dialog h2 { margin: 0; }
+.calibration-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 1fr); gap: 24px; overflow: hidden; min-height: 0; }
+.calibration-columns > .edit-form, .calibration-evidence { overflow: auto; padding: 8px; }
+.calibration-evidence .source-image-viewport { max-height: 54vh; }
+@media (max-width: 850px) { .calibration-columns { grid-template-columns: 1fr; overflow: auto; } .calibration-columns > .edit-form, .calibration-evidence { overflow: visible; } .calibration-evidence .source-image-viewport { max-height: 30vh; } }
+
 :root {
   color-scheme: dark;
   --color-background: #151219;

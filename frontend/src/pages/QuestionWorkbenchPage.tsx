@@ -9,6 +9,8 @@ import ReasoningCenter from '../components/ReasoningCenter';
 import DetailPanel from '../components/DetailPanel';
 import ResizableDivider from '../components/ResizableDivider';
 import ConfirmDialog from '../components/ConfirmDialog';
+import QuestionNotes from '../components/QuestionNotes';
+import type { HintSession } from '../types';
 
 const SIDEBAR_MIN = 320;
 const SIDEBAR_MAX = 500;
@@ -62,6 +64,13 @@ export default function QuestionWorkbenchPage() {
   const [importing, setImporting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [hintSessions, setHintSessions] = useState<Record<number, HintSession>>({});
+  const hintSessionsRef = useRef<Record<number, HintSession>>({});
+  const hintRequests = useRef(new Map<number, symbol>());
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [noteExcerpt, setNoteExcerpt] = useState<ChatMessage | null>(null);
+  const detailLoadVersion = useRef(0);
+  const saveLock = useRef(false);
   const [draftStem, setDraftStem] = useState('');
   const [draftAnswer, setDraftAnswer] = useState('');
   const [draftQuestionType, setDraftQuestionType] = useState('subjective');
@@ -100,6 +109,7 @@ export default function QuestionWorkbenchPage() {
 
   useEffect(() => {
     selectedQuestionIdRef.current = selectedQuestion?.id ?? null;
+    setEditing(false); setNotesOpen(false); setNoteExcerpt(null);
   }, [selectedQuestion?.id]);
 
   useEffect(() => {
@@ -147,6 +157,10 @@ export default function QuestionWorkbenchPage() {
           networkFailures = 0;
           if (selectedQuestionIdRef.current !== questionId) return;
           mergePolledQuestion(q);
+          if (q.analysisStale && q.analysisStatus === 'pending') {
+            const job = await requestJson<JobItem>(`/jobs/${jobId}`, { signal: controller.signal }).catch(() => null);
+            if (job && ['completed', 'needs_review', 'failed'].includes(job.status)) return;
+          }
           if (q.ocrStatus === 'needs_review' && !q.stem.trim()) {
             setError('题干待校准');
             return;
@@ -221,15 +235,21 @@ export default function QuestionWorkbenchPage() {
   }
 
   async function loadQuestionDetail(questionId: number) {
+    const version = ++detailLoadVersion.current;
+    selectedQuestionIdRef.current = questionId;
     const detail = await requestJson<QuestionItem>(`/questions/${questionId}`);
+    if (version !== detailLoadVersion.current || selectedQuestionIdRef.current !== questionId) return;
     setSelectedQuestion(detail);
     setDraftStem(detail.stem);
     setDraftAnswer(detail.correctAnswer ?? '');
     setDraftQuestionType(detail.questionType);
     setDraftOptions([...(detail.options ?? [])].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)));
-    const analysisResult = await requestJson<AnalysisItem>(`/questions/${questionId}/analysis`).catch(() => null);
+    const [analysisResult, messages] = await Promise.all([
+      requestJson<AnalysisItem>(`/questions/${questionId}/analysis`).catch(() => null),
+      requestJson<ChatMessage[]>(`/questions/${questionId}/chat`).catch(() => []),
+    ]);
+    if (version !== detailLoadVersion.current || selectedQuestionIdRef.current !== questionId) return;
     setAnalysis(analysisResult);
-    const messages = await requestJson<ChatMessage[]>(`/questions/${questionId}/chat`).catch(() => []);
     setChatMessages(messages.length > 0 ? messages : buildConversation(detail, analysisResult));
   }
 
@@ -494,7 +514,8 @@ export default function QuestionWorkbenchPage() {
   }
 
   async function handleSaveQuestion() {
-    if (!selectedQuestion) return;
+    if (!selectedQuestion || saveLock.current) return;
+    saveLock.current = true;
     const questionId = selectedQuestion.id;
     setSaving(true);
     setError('');
@@ -508,14 +529,55 @@ export default function QuestionWorkbenchPage() {
           options: normalizeDraftOptions(draftOptions),
         }),
       });
-      await loadQuestionDetail(questionId);
+      hintRequests.current.delete(questionId);
+      updateHintSession(questionId, { active: false, hints: [] });
+      if (selectedQuestionIdRef.current === questionId) await loadQuestionDetail(questionId);
       await loadQuestions();
-      setEditing(false);
+      if (selectedQuestionIdRef.current === questionId) setEditing(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
     } finally {
+      saveLock.current = false;
       setSaving(false);
     }
+  }
+
+  function updateHintSession(questionId: number, session: HintSession) {
+    hintSessionsRef.current = { ...hintSessionsRef.current, [questionId]: session };
+    setHintSessions(hintSessionsRef.current);
+  }
+
+  async function handleHint() {
+    if (!selectedQuestion) return;
+    const questionId = selectedQuestion.id;
+    const previous = hintSessionsRef.current[questionId] ?? { active: false, hints: [] };
+    setEditing(false); setNotesOpen(false);
+    if (hintRequests.current.has(questionId) || previous.hints.length >= 3) {
+      updateHintSession(questionId, { ...previous, active: true }); return;
+    }
+    const level = previous.hints.length + 1;
+    const token = Symbol(); hintRequests.current.set(questionId, token);
+    updateHintSession(questionId, { ...previous, active: true, pending: true, error: '' });
+    try {
+      const response = await requestJson<AgentActionResponse>(`/questions/${questionId}/agent-actions`, {
+        method: 'POST', body: JSON.stringify({ action: 'hint', params: { hintLevel: level, previousHints: previous.hints.map(hint => hint.text) } }),
+      });
+      if (hintRequests.current.get(questionId) !== token) return;
+      const result = response.result;
+      if (response.status !== 'completed' || !result?.hint?.trim() || !result.nextQuestion?.trim() || result.hintLevel !== level || result.revealsAnswer !== false) {
+        throw new Error(response.error?.message ?? '提示未通过校验，请重试当前级别');
+      }
+      updateHintSession(questionId, { ...hintSessionsRef.current[questionId], hints: [...previous.hints, { level, text: result.hint, nextQuestion: result.nextQuestion }], pending: false, error: '' });
+    } catch (err) {
+      if (hintRequests.current.get(questionId) === token) updateHintSession(questionId, { ...hintSessionsRef.current[questionId], pending: false, error: err instanceof Error ? err.message : '提示失败，请重试' });
+    } finally { if (hintRequests.current.get(questionId) === token) hintRequests.current.delete(questionId); }
+  }
+
+  function revealAnalysis() {
+    if (!selectedQuestion) return;
+    const questionId = selectedQuestion.id;
+    updateHintSession(questionId, { ...(hintSessionsRef.current[questionId] ?? { hints: [] }), active: false });
+    setPracticeMode(prev => ({ ...prev, [questionId]: false }));
   }
 
   async function handleGenerateLearningState() {
@@ -538,6 +600,8 @@ export default function QuestionWorkbenchPage() {
 
   async function handleAgentAction(action: AgentActionName, params: Record<string, unknown> = {}) {
     if (!selectedQuestion) return;
+    if (action === 'hint') { await handleHint(); return; }
+    const questionId = selectedQuestion.id;
     setError('');
     setAgentActionPending(true);
     try {
@@ -550,6 +614,7 @@ export default function QuestionWorkbenchPage() {
         return;
       }
       const data = result.result;
+      if (selectedQuestionIdRef.current !== questionId) return;
       if (data.proposalId) setActiveProposalId(data.proposalId);
       const content = data.stem
         ? `相似题候选（${data.qualityStatus === 'needs_review' ? '待复核' : '待确认'}）\n\n${data.stem}\n\n答案：${data.answer ?? '待复核'}\n解析：${data.analysis ?? ''}\n变化策略：${data.variationStrategy ?? ''}`
@@ -793,7 +858,11 @@ export default function QuestionWorkbenchPage() {
         <QuestionSidebar
           questions={questions}
           activeId={selectedQuestion?.id ?? null}
-          onSelect={setSelectedQuestion}
+          onSelect={(question) => {
+            selectedQuestionIdRef.current = question.id;
+            ++detailLoadVersion.current;
+            setAnalysis(null); setChatMessages([]); setEditing(false); setSelectedQuestion(question);
+          }}
           onDelete={handleDeleteQuestion}
           deletingId={deletingId}
           deleteConfirmId={deleteConfirmId}
@@ -824,8 +893,15 @@ export default function QuestionWorkbenchPage() {
           onDragEnd={() => setIsResizing(false)}
         />
         <ReasoningCenter
+          hintSession={hintSessions[selectedQuestion?.id ?? 0]}
+          onHint={handleHint}
+          onReturnToAnswer={() => {
+            if (selectedQuestion) { setPracticeMode(prev => ({ ...prev, [selectedQuestion.id]: true })); setDetailOpen(true); }
+          }}
+          onRevealAnalysis={revealAnalysis}
+          onSaveExcerpt={(message) => { setNoteExcerpt(message); setNotesOpen(true); setDetailOpen(true); }}
           question={selectedQuestion}
-          analysis={analysis}
+          analysis={analysis?.questionId === selectedQuestion?.id ? analysis : null}
           messages={chatMessages}
           reply={reply}
           setReply={setReply}
@@ -852,8 +928,14 @@ export default function QuestionWorkbenchPage() {
           onDragEnd={() => setIsResizing(false)}
         />
         <DetailPanel
+          saving={saving}
+          calibrationError={error}
+          notesContent={selectedQuestion ? <div className="notes-entry">
+            <button type="button" className="outline-button" onClick={() => setNotesOpen(v => !v)}>{notesOpen ? '收起本题笔记' : '本题笔记'}</button>
+            {notesOpen ? <QuestionNotes key={selectedQuestion.id} questionId={selectedQuestion.id} excerpt={noteExcerpt} onExcerptUsed={() => setNoteExcerpt(null)} /> : null}
+          </div> : null}
           question={selectedQuestion}
-          analysis={analysis}
+          analysis={analysis?.questionId === selectedQuestion?.id ? analysis : null}
           editing={editing}
           setEditing={setEditing}
           draftStem={draftStem}
@@ -869,13 +951,14 @@ export default function QuestionWorkbenchPage() {
           onRetryAnalysis={handleReanalyze}
           detailOpen={detailOpen}
           onToggleDetail={() => setDetailOpen((v) => !v)}
-          showAnswer={!practiceMode[selectedQuestion?.id ?? 0]}
+          showAnswer={!practiceMode[selectedQuestion?.id ?? 0] && !hintSessions[selectedQuestion?.id ?? 0]?.active}
           userSelectedOption={selectedOptions[selectedQuestion?.id ?? 0] ?? null}
           onSelectOption={handleSelectOption}
           onSubmitTextAnswer={handleSubmitTextAnswer}
           onToggleAnswer={() => {
             const qid = selectedQuestion?.id;
             if (!qid) return;
+            if (hintSessionsRef.current[qid]?.active) { revealAnalysis(); return; }
             if (!practiceMode[qid]) {
               setPracticeMode((prev) => ({ ...prev, [qid]: true }));
               setSelectedOptions((prev) => {

@@ -25,6 +25,61 @@ def context(**kwargs):
 
 
 class AgentActionsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_all_hint_levels_receive_progressive_rules_and_history(self):
+        import json
+        class FakeClient:
+            async def create_structured_completion(self, *, system_prompt, user_prompt):
+                self_test.assertIn("第1级只提示知识点", system_prompt)
+                self_test.assertIn("第2级给出关键推导", system_prompt)
+                self_test.assertIn("第3级给出更具体", system_prompt)
+                params = json.loads(user_prompt)["params"]
+                level = params["hintLevel"]
+                self_test.assertEqual(len(params["previousHints"]), level - 1)
+                return json.dumps({"hintLevel": level, "hint": f"第{level}步的方向", "nextQuestion": "你如何继续？", "revealsAnswer": False}), 0
+        self_test = self
+        for level in (1, 2, 3):
+            response = await AgentDispatcher(client=FakeClient()).run(AgentActionRequest(
+                traceId=f"level-{level}", questionId=1, action="hint", context=context(),
+                params={"hintLevel": level, "previousHints": ["前级提示"] * (level - 1)},
+            ))
+            self.assertEqual(response.status, "completed")
+            self.assertEqual(response.result.hintLevel, level)
+
+    async def test_leaked_answer_in_hint_or_next_question_fails_without_fake_hint(self):
+        import json
+        for level in (1, 2, 3):
+            for field in ("hint", "nextQuestion", "revealsAnswer"):
+                class FakeClient:
+                    async def create_structured_completion(self, *, system_prompt, user_prompt):
+                        data = {"hintLevel": level, "hint": "先看定义", "nextQuestion": "你如何继续？", "revealsAnswer": False}
+                        data[field] = True if field == "revealsAnswer" else "答案是 A"
+                        return json.dumps(data), 0
+                response = await AgentDispatcher(client=FakeClient()).run(AgentActionRequest(
+                    traceId="leak", questionId=1, action="hint", context=context(), params={"hintLevel": level},
+                ))
+                self.assertEqual(response.status, "failed")
+                self.assertIsNone(response.result)
+
+    async def test_wrong_hint_level_is_rejected_instead_of_relabeled(self):
+        class FakeClient:
+            async def create_structured_completion(self, **kwargs):
+                return '{"hintLevel":1,"hint":"方向","nextQuestion":"继续？","revealsAnswer":false}', 0
+        response = await AgentDispatcher(client=FakeClient()).run(AgentActionRequest(
+            traceId="wrong-level", questionId=1, action="hint", context=context(), params={"hintLevel": 2},
+        ))
+        self.assertEqual(response.status, "failed")
+
+    async def test_correct_option_expression_in_next_question_is_rejected(self):
+        class FakeClient:
+            async def create_structured_completion(self, **kwargs):
+                return '{"hintLevel":3,"hint":"继续推导","nextQuestion":"结果是 n + 1 吗？","revealsAnswer":false}', 0
+        ctx = context()
+        ctx.question.options[0].content = "n+1"
+        response = await AgentDispatcher(client=FakeClient()).run(AgentActionRequest(
+            traceId="expression-leak", questionId=1, action="hint", context=ctx, params={"hintLevel": 3},
+        ))
+        self.assertEqual(response.status, "failed")
+
     async def test_invalid_json_is_repaired_once_within_budget(self):
         class FakeClient:
             def __init__(self):
