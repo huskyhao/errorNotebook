@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from app.schemas.analysis import AnalysisPayload, TaxonomySuggestion
 from app.schemas.question import OptionItem, StructuredQuestion
@@ -14,6 +14,7 @@ AgentAction = Literal[
     "suggest_taxonomy",
     "generate_similar_question",
     "grade_subjective_answer",
+    "study_review",
 ]
 ActionStatus = Literal["completed", "needs_input", "needs_review", "failed"]
 
@@ -149,6 +150,23 @@ class GradeSubjectiveResult(BaseModel):
         return self
 
 
+ReviewEvidenceSource = Literal["question", "attempt", "reference_answer", "analysis"]
+ReviewText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+
+
+class ReviewEvidence(BaseModel):
+    source: ReviewEvidenceSource
+    quote: ReviewText
+
+
+class StudyReviewResult(BaseModel):
+    reviewFocus: ReviewText
+    evidence: list[ReviewEvidence] = Field(min_length=2, max_length=4)
+    reviewSteps: list[ReviewText] = Field(min_length=1, max_length=3)
+    selfCheckQuestion: ReviewText
+    selfCheckCriteria: list[ReviewText] = Field(min_length=1, max_length=3)
+
+
 class AgentActionError(BaseModel):
     code: str
     message: str
@@ -168,6 +186,7 @@ class AgentActionResponse(BaseModel):
         | SuggestTaxonomyResult
         | SimilarQuestionResult
         | GradeSubjectiveResult
+        | StudyReviewResult
         | None
     ) = None
     warnings: list[str] = Field(default_factory=list)

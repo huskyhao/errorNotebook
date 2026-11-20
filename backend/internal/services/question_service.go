@@ -924,7 +924,9 @@ func (s *QuestionService) ApplyTaxonomySuggestion(ctx context.Context, questionI
 }
 
 func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, action string, params map[string]any) (*ai.AgentActionResponse, error) {
-	if action != "diagnose_mistake" && action != "explain_alternative" && action != "hint" && action != "suggest_taxonomy" && action != "generate_similar_question" && action != "grade_subjective_answer" {
+	switch action {
+	case "diagnose_mistake", "explain_alternative", "hint", "suggest_taxonomy", "generate_similar_question", "grade_subjective_answer", "study_review":
+	default:
 		return nil, fmt.Errorf("unsupported agent action: %s", action)
 	}
 	question, err := s.questionRepo.GetByID(questionID)
@@ -937,7 +939,10 @@ func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, 
 	if s.aiClient == nil {
 		return nil, ErrAIUnavailable
 	}
-	analysis, _ := s.analysisRepo.GetLatestByQuestionID(questionID)
+	analysis, analysisErr := s.analysisRepo.GetLatestByQuestionID(questionID)
+	if action == "study_review" && analysisErr != nil {
+		return nil, analysisErr
+	}
 	var analysisPayload *ai.AnalysisPayload
 	if analysis != nil && !analysisIsStale(question, analysis) {
 		var payload ai.AnalysisPayload
@@ -945,26 +950,57 @@ func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, 
 			analysisPayload = &payload
 		}
 	}
-	categories, _ := s.listCategories(ctx)
-	tags, _ := s.listTags(ctx)
-	messages, _ := s.chatRepo.ListByQuestionID(questionID)
 	fingerprint := questionContentFingerprint(question)
+	warnings := parseWarnings(question.StructureWarnings)
+	agentContext := ai.AgentContext{
+		Question: toAIStructuredQuestion(question, warnings), Warnings: warnings,
+		ReferenceAnswer: derefString(question.CorrectAnswer), ReferenceAnswerSource: "question.correctAnswer",
+		LatestAnswer: derefString(question.UserAnswer), Analysis: analysisPayload, ContentFingerprint: fingerprint, Version: fingerprint,
+	}
+	if action == "study_review" {
+		if question.AnalysisStale || question.AnalysisStatus == "needs_review" || (analysis != nil && analysisIsStale(question, analysis)) {
+			agentContext.Analysis = nil
+			agentContext.ReferenceAnswer = ""
+			agentContext.ReferenceAnswerSource = ""
+		}
+	} else {
+		categories, _ := s.listCategories(ctx)
+		tags, _ := s.listTags(ctx)
+		messages, _ := s.chatRepo.ListByQuestionID(questionID)
+		agentContext.CategoryCandidates = categoryNamesForAI(categories)
+		agentContext.TagCandidates = tagNames(tags)
+		agentContext.Conversation = toAIConversation(messages)
+	}
 	actionClient := s.aiClient
 	if s.aiClientAsync != nil {
 		actionClient = s.aiClientAsync
 	}
 	resp, err := actionClient.AgentAction(ctx, ai.AgentActionRequest{
 		TraceID: fmt.Sprintf("trace_agent_%d", time.Now().UnixNano()), QuestionID: questionID, Action: action,
-		Context: ai.AgentContext{
-			Question: toAIStructuredQuestion(question, parseWarnings(question.StructureWarnings)),
-			Warnings: parseWarnings(question.StructureWarnings), ReferenceAnswer: derefString(question.CorrectAnswer),
-			ReferenceAnswerSource: "question.correctAnswer", LatestAnswer: derefString(question.UserAnswer),
-			Analysis: analysisPayload, Conversation: toAIConversation(messages), CategoryCandidates: categoryNamesForAI(categories),
-			TagCandidates: tagNames(tags), ContentFingerprint: fingerprint, Version: fingerprint,
-		}, Params: params,
+		Context: agentContext, Params: params,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if action == "study_review" && resp.Status == "completed" {
+		latestQuestion, err := s.questionRepo.GetByID(questionID)
+		if err != nil {
+			return nil, err
+		}
+		if latestQuestion == nil {
+			return nil, ErrQuestionNotFound
+		}
+		latestAnalysis, err := s.analysisRepo.GetLatestByQuestionID(questionID)
+		if err != nil {
+			return nil, err
+		}
+		sameAnalysis := (analysis == nil && latestAnalysis == nil) ||
+			(analysis != nil && latestAnalysis != nil && analysis.ID == latestAnalysis.ID)
+		if !sameAnalysis || latestQuestion.AnalysisStale || latestQuestion.AnalysisStatus == "needs_review" || questionContentFingerprint(latestQuestion) != fingerprint {
+			resp.Status = "needs_input"
+			resp.Result = nil
+			resp.Warnings = []string{"review_context_changed"}
+		}
 	}
 	if s.proposalRepo != nil && (action == "generate_similar_question" || action == "grade_subjective_answer") && resp != nil && len(resp.Result) > 0 && (resp.Status == "completed" || resp.Status == "needs_review") {
 		var envelope struct {

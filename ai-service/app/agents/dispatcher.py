@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from app.agents.study_review import StudyReviewWorkflow
 from app.core.config import settings
 from app.core.logging import format_log
 from app.schemas.agent import (
@@ -45,8 +46,11 @@ class AgentDispatcher:
 
     def __init__(self, client: Any | None = None) -> None:
         self._client = client if client is not None else build_openai_client()
+        self._study_review = StudyReviewWorkflow(self._client)
 
     async def run(self, request: AgentActionRequest) -> AgentActionResponse:
+        if request.action == "study_review":
+            return await self._study_review.run(request)
         started = time.perf_counter()
         warnings = self._trim_context(request)
         preflight = self._preflight(request)

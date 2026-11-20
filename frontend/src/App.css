@@ -11,6 +11,15 @@
 .note-source { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .hint-card { border: 1px solid var(--color-border); border-radius: 12px; padding: 20px; background: var(--color-surface-low); }
 .hint-card h4 { color: var(--color-text-secondary); }
+.study-review { overflow-wrap: anywhere; }
+.study-review-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.study-review-header h3, .study-review li p { margin: 0; }
+.study-review h4 { margin-bottom: 8px; }
+.study-review ol, .study-review ul { padding-inline-start: 22px; }
+.study-review li + li { margin-top: 8px; }
+.study-review details { margin: 12px 0; }
+.study-review summary { cursor: pointer; color: var(--color-text-secondary); }
+.study-review-evidence blockquote { margin: 4px 0; white-space: pre-wrap; }
 .calibration-dialog { position: fixed; z-index: 100; inset: 70px 4vw 30px; padding: 20px; background: var(--color-background); border: 1px solid var(--color-border); border-radius: 12px; box-shadow: 0 0 0 100vmax #0009; display: flex; flex-direction: column; }
 .calibration-dialog > header { justify-content: space-between; padding: 0; }
 .calibration-dialog h2 { margin: 0; }

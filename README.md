@@ -98,6 +98,8 @@ docker compose -f docker-compose.yml -f docker-compose.paddleocr.yml down
 
 ## 使用说明
 
+题目工作台提交作答后，可在中栏的「复盘教练」生成复习计划。展开「查看引用依据」可核对原始材料，完成自测后再展开核对要点。点击「存为本题笔记」可以编辑并保存。已有 Python 环境更新分支后需重新安装 `ai-service/requirements.txt`，Docker 启动方式使用 `--build`。
+
 - 每次部署使用独立题库，当前不提供注册、登录和多用户隔离。
 - 本地 OCR 识别文字；代码字符、公式上下标和图形仍需核对。
 - 主观题支持人工批改；PDF 导入与整卷拆题暂不支持。

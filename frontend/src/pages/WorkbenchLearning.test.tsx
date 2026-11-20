@@ -3,14 +3,23 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import QuestionWorkbenchPage from './QuestionWorkbenchPage';
 import { requestJson } from '../utils';
-import type { QuestionItem } from '../types';
+import type { QuestionItem, StudyReviewPlan } from '../types';
 jest.mock('../utils', () => ({ ...jest.requireActual('../utils'), requestJson: jest.fn() }));
 const request = requestJson as jest.Mock;
 let items: QuestionItem[];
 let hint: jest.Mock;
+let studyReview: jest.Mock;
+const reviewPlan: StudyReviewPlan = {
+  reviewFocus: '核对选项与已知条件',
+  evidence: [{ source: 'attempt', quote: 'B' }, { source: 'reference_answer', quote: 'A' }],
+  reviewSteps: ['逐项代入验证'],
+  selfCheckQuestion: '怎样检查条件有没有遗漏？',
+  selfCheckCriteria: ['先列出题干中的全部条件'],
+};
 beforeEach(() => {
   request.mockReset();
   hint = jest.fn(async (level: number) => ({ status: 'completed', result: { hintLevel: level, hint: `真实响应隔离样本${level}`, nextQuestion: '你准备怎样做？', revealsAnswer: false } }));
+  studyReview = jest.fn(async (id: number) => ({ questionId: id, action: 'study_review', status: 'completed', result: reviewPlan }));
   items = [1, 2].map(id => ({ id, stem: `测试题${id}`, sourceType: 'image', imagePath: `question/${id}.png`, questionType: 'single_choice', isFavorited: false, ocrStatus: 'completed', analysisStatus: 'completed', correctAnswer: 'A', rawOcrText: '原文内含最终答案', structureWarnings: ['missing_options_C', 'ocr_code_review_recommended', 'ocr_math_layout_review_recommended'], options: [{ key: 'A', content: '条件甲' }, { key: 'B', content: '条件乙' }] }));
   request.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === '/questions') return items;
@@ -19,7 +28,14 @@ beforeEach(() => {
     const match = path.match(/^\/questions\/(\d+)(?:\/(.+))?$/);
     if (!match) throw new Error(path);
     const id = Number(match[1]);
-    if (match[2] === 'agent-actions') return hint(JSON.parse(String(init?.body)).params.hintLevel, id);
+    if (match[2] === 'agent-actions') {
+      const body = JSON.parse(String(init?.body));
+      return body.action === 'study_review' ? studyReview(id, init?.signal) : hint(body.params.hintLevel, id);
+    }
+    if (match[2] === 'notes') {
+      if (init?.method !== 'POST') return [];
+      return { id: 100, questionId: id, version: 1, updatedAt: '2026-11-20', ...JSON.parse(String(init.body)) };
+    }
     if (match[2] === 'analysis') return { id: id + 5, questionId: id, provider: 'offline', isStale: items[id - 1].analysisStale, createdAt: '', content: { answer: '最终答案', summary: '最终结论', steps: ['暴露步骤'] } };
     if (match[2] === 'chat') return [{ id: id + 10, questionId: id, role: 'assistant', message: '历史回答包含答案', createdAt: '2026-10-27' }];
     if (init?.method === 'PATCH') items[id - 1] = { ...items[id - 1], ...JSON.parse(String(init.body)), analysisStale: true };
@@ -34,6 +50,44 @@ async function open() {
   fireEvent.click(screen.getByRole('button', { name: /测试题1/ }));
   await screen.findByText('历史回答包含答案');
 }
+
+test('study review maps missing evidence, hides the check criteria, and saves through the note editor', async () => {
+  items[0].userAnswer = 'B';
+  studyReview.mockResolvedValueOnce({ questionId: 1, action: 'study_review', status: 'needs_input', warnings: ['missing_review_basis'] });
+  await open();
+  const review = within(screen.getByRole('article', { name: '复盘教练' }));
+  fireEvent.click(review.getByRole('button', { name: '生成复盘' }));
+  expect(await review.findByRole('alert')).toHaveTextContent('请先生成或更新本题解析');
+  fireEvent.click(review.getByRole('button', { name: '重试复盘' }));
+  await review.findByText(reviewPlan.selfCheckQuestion);
+  const criteria = review.getByText(reviewPlan.selfCheckCriteria[0]);
+  expect(criteria.closest('details')).not.toHaveAttribute('open');
+  expect(review.getByText('查看核对要点')).toBeInTheDocument();
+  fireEvent.click(review.getByRole('button', { name: '存为本题笔记' }));
+  const noteEditor = await screen.findByRole('textbox', { name: '笔记内容' }) as HTMLTextAreaElement;
+  expect(noteEditor.value).toContain(reviewPlan.selfCheckQuestion);
+  expect(request.mock.calls.some(([path, init]) => path === '/questions/1/notes' && init?.method === 'POST')).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: '保存笔记' }));
+  await screen.findByText('笔记已保存');
+  const [, init] = request.mock.calls.find(([path, options]) => path === '/questions/1/notes' && options?.method === 'POST')!;
+  const note = JSON.parse(init.body);
+  expect(note).toMatchObject({ sourceKind: 'ai', sourceSnapshot: expect.stringContaining(reviewPlan.reviewFocus) });
+});
+
+test('review of an unanswered question is unavailable and switching questions aborts an older review', async () => {
+  items[0].userAnswer = 'B';
+  let resolve!: (value: unknown) => void;
+  studyReview.mockReturnValueOnce(new Promise(yes => { resolve = yes; }));
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: '生成复盘' }));
+  expect(await screen.findByText('正在根据本次作答生成复盘…')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: /测试题2/ }));
+  await screen.findByRole('heading', { name: '测试题2' });
+  expect(studyReview.mock.calls[0][1].aborted).toBe(true);
+  await act(async () => resolve({ questionId: 1, action: 'study_review', status: 'completed', result: reviewPlan }));
+  expect(screen.queryByText(reviewPlan.reviewFocus)).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '生成复盘' })).toBeDisabled();
+});
 test('three hint levels, same-level retry, cross-column concealment and explicit reveal', async () => {
   await open();
   fireEvent.click(screen.getByRole('button', { name: '分级提示' }));

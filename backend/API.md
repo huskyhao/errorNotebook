@@ -747,6 +747,16 @@ Python 侧动作契约、错误结构和 multipart 解析示例见 `ai-service/R
 
 `agent-actions` 的 `hint` 支持 `params: {"hintLevel":2,"previousHints":["前一级提示正文"]}`，级别为 1/2/3。返回 `hintLevel,hint,nextQuestion,revealsAnswer`。级别不符、泄露标记或命中直接答案检查时，在既有预算内修复；仍不满足则明确失败。前端只展示对应级别且 `completed`、`revealsAnswer=false` 的结果，失败不升级。动作调用使用现有较长 AI 超时配置。
 
+### 复盘教练
+
+`POST /api/v1/questions/{id}/agent-actions` 接收 `{"action":"study_review"}`。Go 从当前题目读取题干、最近作答、参考答案和可用解析，通过现有内部 Agent 接口请求 Python。若解析已过期或待复核，需要先更新解析。该动作只返回复盘计划，保存通过下方笔记接口完成。
+
+| 状态 | 响应 |
+| --- | --- |
+| `completed` | `result` 含 `reviewFocus`、`evidence: [{source, quote}]`、`reviewSteps`、`selfCheckQuestion`、`selfCheckCriteria`。引用来源为 `question`、`attempt`、`reference_answer` 或 `analysis`。 |
+| `needs_input` | `warnings` 含 `missing_question_stem`、`missing_user_answer`、`missing_review_basis` 或 `review_context_changed`。题目、作答或解析在生成期间变更时返回最后一种，需重新发起。 |
+| 上游失败 | 沿用 Agent 错误信封。引用或格式修复仍失败时，错误消息含上游代码 `INVALID_OUTPUT`。 |
+
 ### 单题笔记
 
 统一使用 `{data: ...}` 包装，笔记内容最多 20000 字，原文快照最多 200000 字。

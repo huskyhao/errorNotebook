@@ -2,6 +2,7 @@ import React, { useRef } from 'react';
 import { formatTime } from '../utils';
 import type { QuestionItem, AnalysisItem, ChatMessage, PromptAction, AgentActionName, HintSession } from '../types';
 import MarkdownRenderer from './MarkdownRenderer';
+import StudyReview from './StudyReview';
 import aiAvatar from '../assets/line-husky-nobackground.png';
 import {
   HierarchyIcon,
@@ -174,6 +175,15 @@ export default function ReasoningCenter({
                   </button>
                 </div>
               </article>
+            ) : null}
+            {question?.stem.trim() ? (
+              <StudyReview
+                key={JSON.stringify([question.id, question.stem, question.questionType, question.options, question.userAnswer,
+                  question.correctAnswer, question.analysisStale, question.analysisStatus === 'needs_review', analysis?.id, analysis?.isStale])}
+                question={question}
+                hidden={!!hintSession?.active}
+                onSaveExcerpt={onSaveExcerpt}
+              />
             ) : null}
             {!hintSession?.active && question && !analysis && question.ocrStatus === 'failed' ? (
               <article className="analysis-card" role="alert">

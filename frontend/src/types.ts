@@ -147,13 +147,8 @@ export type CategoryTreeNode = {
 };
 export type NavItem = { key: string; label: string; icon: React.ReactNode; path?: string };
 export type PromptAction = { key: string; label: string; prompt: string; icon: React.ReactNode };
-export type AgentActionName = 'diagnose_mistake' | 'explain_alternative' | 'hint' | 'suggest_taxonomy' | 'generate_similar_question' | 'grade_subjective_answer';
-export type AgentActionResponse = {
-  traceId: string;
-  questionId: number;
-  action: AgentActionName;
-  status: 'completed' | 'needs_input' | 'needs_review' | 'failed';
-  result?: {
+export type AgentActionName = 'diagnose_mistake' | 'explain_alternative' | 'hint' | 'suggest_taxonomy' | 'generate_similar_question' | 'grade_subjective_answer' | 'study_review';
+export type AgentActionResponse<Result = {
     mistakeReason?: string;
     reasonType?: string;
     evidence?: string[];
@@ -182,9 +177,22 @@ export type AgentActionResponse = {
     feedback?: string;
     uncertainties?: string[];
     requiresHumanReview?: boolean;
-  };
+}> = {
+  traceId: string;
+  questionId: number;
+  action: AgentActionName;
+  status: 'completed' | 'needs_input' | 'needs_review' | 'failed';
+  result?: Result | null;
   warnings?: string[];
   error?: { code?: string; message?: string };
+};
+
+export type StudyReviewPlan = {
+  reviewFocus: string;
+  evidence: Array<{ source: 'question' | 'attempt' | 'reference_answer' | 'analysis'; quote: string }>;
+  reviewSteps: string[];
+  selfCheckQuestion: string;
+  selfCheckCriteria: string[];
 };
 
 export type PracticeSessionListItem = {

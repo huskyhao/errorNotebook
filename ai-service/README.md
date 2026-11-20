@@ -1,10 +1,10 @@
 # ai-service
 
-`ai-service` 是 ErroNotebook 的 AI 能力服务，当前负责四类能力：
+`ai-service` 是 ErroNotebook 的 AI 能力服务，当前提供以下能力：
 
 1. OCR 识图与题目结构化
 2. 题目解析与 LLM 结构化输出
-3. 单题辅导 Agent：错因诊断、换种讲法、分级提示、分类标签建议
+3. 单题辅导 Agent：错因诊断、换种讲法、分级提示、分类标签建议、相似题生成、主观题评分建议和复盘教练
 
 它可以单独启动和调试，不需要先启动完整项目。`Go` 业务端联调只是后续集成阶段需要。
 
@@ -46,6 +46,10 @@
 * 带图片追问缺少视觉模型配置时返回 `VISION_CONFIG_MISSING`
 * 图片解析会优先调用视觉 provider；视觉 provider 暂时不可用时，若文本 provider 可用，会基于 OCR 结构化结果降级解析并返回 `multimodal_fallback_to_ocr` warning
 * `AI_MAX_ATTEMPTS` 默认 3（包含首次调用），结构修复最多 1 次；`AI_ACTION_TIMEOUT_SECONDS` 控制单动作超时
+
+### 复盘教练
+
+内部 Agent 接口使用 `action=study_review`。LangGraph 首先检查题干、作答和参考材料，资料齐全时调用已有文本模型生成结构化计划。校验节点要求计划至少逐字引用一条作答和一条参考答案或解析。格式或引用错误时，图按 `AI_MAX_ATTEMPTS` 和 `AI_MAX_REPAIRS` 配置最多回到生成节点一次。资料不足直接返回 `needs_input`，模型调用错误沿用 Agent 的错误响应。`meta.attempts` 记录实际调用次数。
 
 ## 启动方式
 

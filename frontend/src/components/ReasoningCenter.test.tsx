@@ -22,7 +22,7 @@ test('failed OCR offers calibration without promising analysis is running', () =
 test('completed OCR stays visible while analysis is processing', () => {
   const question = { id: 1, stem: '已保存的题干', ocrStatus: 'completed', analysisStatus: 'processing' } as QuestionItem;
   render(<ReasoningCenter {...props} question={question} />);
-  expect(screen.getByRole('heading')).toHaveTextContent('已保存的题干');
+  expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('已保存的题干');
   expect(screen.getByRole('status')).toHaveTextContent('解析中');
 });
 
