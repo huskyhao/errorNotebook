@@ -2249,6 +2249,49 @@ button {
   margin-bottom: 20px;
 }
 
+.unfinished-practice {
+  margin-bottom: 16px;
+}
+
+.unfinished-practice h2 {
+  margin: 0 0 6px;
+  font-size: 16px;
+}
+
+.unfinished-practice ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 9rem;
+  overflow-y: auto;
+}
+
+.unfinished-practice li a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  color: var(--color-text);
+  text-decoration: none;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.unfinished-practice li a:hover,
+.unfinished-practice li a:focus-visible {
+  background: var(--color-surface);
+}
+
+.unfinished-practice small {
+  display: block;
+  color: var(--color-text-muted);
+}
+
+.unfinished-practice-action {
+  flex-shrink: 0;
+  color: var(--color-primary);
+}
+
 .practice-setup-header h1 {
   margin: 0;
   font-family: var(--font-display);
@@ -2334,6 +2377,7 @@ button {
 
 .practice-select-card {
   display: flex;
+  width: 100%;
   align-items: flex-start;
   gap: 12px;
   padding: 12px;
@@ -2347,6 +2391,13 @@ button {
 
 .practice-select-card:hover {
   border-color: var(--color-primary-strong);
+}
+
+.practice-inputs {
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
 }
 
 .practice-select-card.is-selected {
@@ -2469,6 +2520,8 @@ button {
 
 .practice-bottom-bar {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   align-items: center;
   justify-content: space-between;
   margin-top: auto;
@@ -2478,6 +2531,7 @@ button {
 
 .practice-nav-buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -2662,7 +2716,7 @@ button {
   border-left: 3px solid var(--color-success);
 }
 
-.result-question-card:not(.is-correct):not(.is-skipped) {
+.result-question-card.is-wrong {
   border-left: 3px solid #f07b7b;
 }
 

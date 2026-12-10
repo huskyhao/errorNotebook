@@ -139,7 +139,12 @@ func (h *PracticeHandler) CreateSession(c *gin.Context) {
 }
 
 func (h *PracticeHandler) ListSessions(c *gin.Context) {
-	sessions, err := h.practiceService.ListSessions()
+	status := c.Query("status")
+	if status != "" && status != "in_progress" && status != "submitted" {
+		response.Error(c, http.StatusBadRequest, "INVALID_STATUS", "status must be in_progress or submitted")
+		return
+	}
+	sessions, err := h.practiceService.ListSessions(status)
 	if err != nil {
 		response.Error(c, http.StatusInternalServerError, "SESSION_LIST_FAILED", err.Error())
 		return

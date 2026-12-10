@@ -114,30 +114,33 @@ type ImportQuestionResult struct {
 }
 
 type QuestionDetail struct {
-	ID                  int64                   `json:"id"`
-	Stem                string                  `json:"stem"`
-	QuestionType        string                  `json:"questionType"`
-	CorrectAnswer       *string                 `json:"correctAnswer,omitempty"`
-	UserAnswer          *string                 `json:"userAnswer,omitempty"`
-	OCRStatus           string                  `json:"ocrStatus"`
-	AnalysisStatus      string                  `json:"analysisStatus"`
-	AnalysisStale       bool                    `json:"analysisStale"`
-	SourceType          string                  `json:"sourceType"`
-	RawOCRText          *string                 `json:"rawOcrText,omitempty"`
-	StructureWarnings   []string                `json:"structureWarnings,omitempty"`
-	StructureConfidence *float64                `json:"structureConfidence,omitempty"`
-	ParseSource         string                  `json:"parseSource"`
-	QualityStatus       string                  `json:"qualityStatus"`
-	CategoryID          *int64                  `json:"categoryId,omitempty"`
-	CategoryName        *string                 `json:"categoryName,omitempty"`
-	DiagramDescription  *string                 `json:"diagramDescription,omitempty"`
-	HasDiagram          bool                    `json:"hasDiagram"`
-	ImagePath           *string                 `json:"imagePath,omitempty"`
-	IsFavorited         bool                    `json:"isFavorited"`
-	Options             []models.QuestionOption `json:"options"`
-	Assets              []models.QuestionAsset  `json:"assets"`
-	Tags                []models.Tag            `json:"tags,omitempty"`
-	LearningState       *LearningStateDetail    `json:"learningState,omitempty"`
+	ID                    int64                   `json:"id"`
+	Stem                  string                  `json:"stem"`
+	QuestionType          string                  `json:"questionType"`
+	CorrectAnswer         *string                 `json:"correctAnswer,omitempty"`
+	ReferenceAnswer       string                  `json:"referenceAnswer,omitempty"`
+	ReferenceAnswerSource string                  `json:"referenceAnswerSource,omitempty"`
+	UserAnswer            *string                 `json:"userAnswer,omitempty"`
+	OCRStatus             string                  `json:"ocrStatus"`
+	AnalysisStatus        string                  `json:"analysisStatus"`
+	AnalysisStale         bool                    `json:"analysisStale"`
+	SourceType            string                  `json:"sourceType"`
+	RawOCRText            *string                 `json:"rawOcrText,omitempty"`
+	StructureWarnings     []string                `json:"structureWarnings,omitempty"`
+	StructureConfidence   *float64                `json:"structureConfidence,omitempty"`
+	ParseSource           string                  `json:"parseSource"`
+	QualityStatus         string                  `json:"qualityStatus"`
+	PracticeAvailability  string                  `json:"practiceAvailability"`
+	CategoryID            *int64                  `json:"categoryId,omitempty"`
+	CategoryName          *string                 `json:"categoryName,omitempty"`
+	DiagramDescription    *string                 `json:"diagramDescription,omitempty"`
+	HasDiagram            bool                    `json:"hasDiagram"`
+	ImagePath             *string                 `json:"imagePath,omitempty"`
+	IsFavorited           bool                    `json:"isFavorited"`
+	Options               []models.QuestionOption `json:"options"`
+	Assets                []models.QuestionAsset  `json:"assets"`
+	Tags                  []models.Tag            `json:"tags,omitempty"`
+	LearningState         *LearningStateDetail    `json:"learningState,omitempty"`
 }
 
 type UpdateQuestionInput struct {
@@ -216,102 +219,55 @@ func (s *QuestionService) BatchImportQuestions(ctx context.Context, input BatchI
 	if sourceType := strings.TrimSpace(input.SourceType); sourceType != "" && sourceType != "image" {
 		return nil, fmt.Errorf("batch import only supports image files")
 	}
-	for _, fileHeader := range input.Files {
-		if err := validateImageFile(fileHeader); err != nil {
-			return nil, err
-		}
-	}
-
 	batch := &models.BatchImport{TotalFiles: len(input.Files)}
 	if err := s.batchRepo.CreateBatch(batch); err != nil {
 		return nil, err
 	}
 
-	items := make([]models.BatchImportItem, len(input.Files))
 	for i, fh := range input.Files {
-		question := &models.Question{
-			Stem:           "",
-			QuestionType:   "subjective",
-			OCRStatus:      "queued",
-			AnalysisStatus: "queued",
-			SourceType:     strings.TrimSpace(input.SourceType),
+		item := models.BatchImportItem{BatchID: batch.ID, FileIndex: i, FileName: fh.Filename, Status: "queued", ProcessingStage: "queued"}
+		if err := validateImageFile(fh); err != nil {
+			item.Status, item.ProcessingStage = "failed", "upload"
+			message := err.Error()
+			item.ErrorMsg = &message
+			if err := s.batchRepo.UpdateItem(&item); err != nil {
+				return nil, err
+			}
+			continue
 		}
-		if question.SourceType == "" {
-			question.SourceType = "image"
-		}
+		question := &models.Question{QuestionType: "subjective", OCRStatus: "queued", AnalysisStatus: "queued", SourceType: "image"}
 		if err := s.questionRepo.Create(question); err != nil {
 			return nil, err
 		}
+		item.QuestionID = question.ID
 		objectKey, err := s.storeUploadedImage(ctx, question.ID, fh)
 		if err != nil {
-			question.OCRStatus = "failed"
-			_ = s.questionRepo.Update(question)
-			return nil, fmt.Errorf("store uploaded image: %w", err)
+			item.Status, item.ProcessingStage = "failed", "upload"
+			message := err.Error()
+			item.ErrorMsg = &message
+			if err := s.questionRepo.UpdateFields(question.ID, map[string]any{"ocr_status": "failed"}); err != nil {
+				return nil, err
+			}
+			if err := s.batchRepo.UpdateItem(&item); err != nil {
+				return nil, err
+			}
+			continue
 		}
-		question.ImagePath = &objectKey
-		if err := s.questionRepo.Update(question); err != nil {
+		item.ObjectKey = objectKey
+		item.JobID = newJobID("ocr")
+		if err := s.questionRepo.UpdateFields(question.ID, map[string]any{"image_path": objectKey}); err != nil {
 			return nil, err
 		}
-		job := &models.Job{
-			JobID: newJobID("ocr"), QuestionID: question.ID, JobType: "ocr",
-			Status: "queued", MaxAttempts: 3, ProcessingStage: "queued",
-		}
-		if err := s.jobRepo.Create(job); err != nil {
+		job := &models.Job{JobID: item.JobID, QuestionID: question.ID, JobType: "ocr", Status: "queued", MaxAttempts: 3, ProcessingStage: "queued"}
+		if err := s.batchRepo.Enqueue(&item, job); err != nil {
 			return nil, err
 		}
-		items[i] = models.BatchImportItem{
-			BatchID:         batch.ID,
-			QuestionID:      question.ID,
-			JobID:           job.JobID,
-			ObjectKey:       objectKey,
-			FileIndex:       i,
-			FileName:        fh.Filename,
-			Status:          "queued",
-			ProcessingStage: "queued",
-		}
 	}
-	if err := s.batchRepo.CreateItems(items); err != nil {
-		return nil, err
-	}
-
-	result := &BatchImportResult{
-		BatchID: batch.ID,
-		Total:   len(input.Files),
-	}
-	for _, item := range items {
-		if item.Status == "pending" {
-			item.Status = "queued"
-		}
-		result.Questions = append(result.Questions, BatchImportItemResult{
-			FileIndex:       item.FileIndex,
-			FileName:        item.FileName,
-			QuestionID:      item.QuestionID,
-			JobID:           item.JobID,
-			Status:          item.Status,
-			ProcessingStage: item.ProcessingStage,
-		})
-	}
-	return result, nil
-}
-
-func (s *QuestionService) failBatchItem(item *models.BatchImportItem, stage string, message string) {
-	item.Status = "failed"
-	item.ProcessingStage = stage
-	errMsg := strings.TrimSpace(message)
-	if errMsg == "" {
-		errMsg = "batch item failed"
-	}
-	item.ErrorMsg = &errMsg
-	_ = s.batchRepo.UpdateItem(item)
+	return s.GetBatchImport(ctx, batch.ID)
 }
 
 func (s *QuestionService) markQuestionOCRFailed(questionID int64) {
-	question, err := s.questionRepo.GetByID(questionID)
-	if err != nil || question == nil {
-		return
-	}
-	question.OCRStatus = "failed"
-	_ = s.questionRepo.Update(question)
+	_ = s.questionRepo.UpdateFields(questionID, map[string]any{"ocr_status": "failed"})
 }
 
 func (s *QuestionService) GetBatchImport(ctx context.Context, batchID int64) (*BatchImportResult, error) {
@@ -403,6 +359,7 @@ func (s *QuestionService) ImportQuestion(ctx context.Context, input ImportQuesti
 
 	objectKey, err := s.storeUploadedImage(ctx, question.ID, input.FileHeader)
 	if err != nil {
+		s.markQuestionOCRFailed(question.ID)
 		return nil, err
 	}
 	question.ImagePath = &objectKey
@@ -474,6 +431,12 @@ func (s *QuestionService) GetQuestion(ctx context.Context, id int64) (*QuestionD
 	}
 
 	detail := toQuestionDetail(question)
+	latest, err := s.analysisRepo.GetLatestByQuestionID(id)
+	if err != nil {
+		return nil, err
+	}
+	basis := currentPracticeEvidence(question, latest)
+	detail.ReferenceAnswer, detail.ReferenceAnswerSource = basis.answer, basis.source
 	s.attachLearningState(detail)
 	return detail, nil
 }
@@ -537,7 +500,7 @@ func (s *QuestionService) UpdateQuestion(ctx context.Context, id int64, input Up
 				optionsForQuality = input.Options
 			}
 			question.ParseSource = "manual_corrected"
-			if strings.TrimSpace(question.Stem) != "" && question.OCRStatus == "failed" {
+			if !missingPracticeStem(question.Stem, nil) && (question.OCRStatus == "failed" || question.OCRStatus == "needs_review") {
 				// Manual input resolves the question, not the historical failed OCR Job.
 				question.OCRStatus = "completed"
 				if question.AnalysisStatus == "queued" || question.AnalysisStatus == "" {
@@ -574,6 +537,12 @@ func (s *QuestionService) UpdateQuestion(ctx context.Context, id int64, input Up
 		}
 		if before != questionSurfaceFingerprint(question) {
 			question.AnalysisStale = true
+		}
+		if input.CorrectAnswer != nil {
+			question.ConfirmedAnswerFingerprint = ""
+			if *question.CorrectAnswer != "" {
+				question.ConfirmedAnswerFingerprint = questionSurfaceFingerprint(question)
+			}
 		}
 		return repo.Update(question)
 	})
@@ -644,7 +613,7 @@ func (s *QuestionService) SubmitAnswer(ctx context.Context, id int64, input Subm
 
 	answer := strings.TrimSpace(input.UserAnswer)
 	question.UserAnswer = &answer
-	if err := s.questionRepo.UpdateFields(id, map[string]any{"user_answer": answer}); err != nil {
+	if err := s.questionRepo.UpdateFields(id, map[string]any{"user_answer": answer, "user_answered_at": time.Now()}); err != nil {
 		return nil, err
 	}
 
@@ -652,76 +621,60 @@ func (s *QuestionService) SubmitAnswer(ctx context.Context, id int64, input Subm
 }
 
 func (s *QuestionService) AnalyzeQuestion(ctx context.Context, id int64) (*AnalyzeQuestionResult, error) {
-	question, err := s.questionRepo.GetByID(id)
+	var job *models.Job
+	err := s.questionRepo.Mutate(id, func(q *models.Question, repo *repository.QuestionRepository) error {
+		jobs := repo.Jobs()
+		active, err := jobs.FindActiveByQuestionIDAndType(id, "analyze")
+		if err != nil {
+			return err
+		}
+		if active != nil {
+			job = active
+			return nil
+		}
+		job = &models.Job{JobID: newJobID("analyze"), QuestionID: id, JobType: "analyze", Status: "queued", MaxAttempts: 3, ProcessingStage: "queued"}
+		if err := jobs.Create(job); err != nil {
+			return err
+		}
+		return repo.UpdateFields(q.ID, map[string]any{"analysis_status": "queued"})
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrQuestionNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	if question == nil {
-		return nil, ErrQuestionNotFound
-	}
-	if active, err := s.jobRepo.FindActiveByQuestionIDAndType(id, "analyze"); err != nil {
-		return nil, err
-	} else if active != nil {
-		return &AnalyzeQuestionResult{JobID: active.JobID, QuestionID: id, Status: active.Status}, nil
-	}
-
-	job := &models.Job{
-		JobID: newJobID("analyze"), QuestionID: id, JobType: "analyze",
-		Status: "queued", MaxAttempts: 3, ProcessingStage: "queued",
-	}
-	if err := s.jobRepo.Create(job); err != nil {
-		return nil, err
-	}
-
-	question.AnalysisStatus = "queued"
-	if err := s.questionRepo.UpdateFields(id, map[string]any{"analysis_status": "queued"}); err != nil {
-		return nil, err
-	}
-
-	return &AnalyzeQuestionResult{
-		JobID:      job.JobID,
-		QuestionID: id,
-		Status:     "queued",
-	}, nil
+	return &AnalyzeQuestionResult{JobID: job.JobID, QuestionID: id, Status: job.Status}, nil
 }
 
 func (s *QuestionService) RetryOCR(ctx context.Context, id int64) (*AnalyzeQuestionResult, error) {
-	question, err := s.questionRepo.GetByID(id)
-	if err != nil {
-		return nil, err
-	}
-	if question == nil {
+	var job *models.Job
+	err := s.questionRepo.Mutate(id, func(q *models.Question, repo *repository.QuestionRepository) error {
+		jobs := repo.Jobs()
+		var err error
+		job, err = jobs.GetLatestByQuestionIDAndType(id, "ocr")
+		if err != nil {
+			return err
+		}
+		if job == nil {
+			return fmt.Errorf("ocr job not found")
+		}
+		if job.Status != "failed" {
+			return nil
+		}
+		job.Attempts = 0
+		if err := jobs.ResetForRetry(job); err != nil {
+			return err
+		}
+		return repo.UpdateFields(q.ID, map[string]any{"ocr_status": "queued", "analysis_status": "queued"})
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrQuestionNotFound
 	}
-	job, err := s.jobRepo.GetLatestByQuestionIDAndType(id, "ocr")
 	if err != nil {
 		return nil, err
 	}
-	if job == nil {
-		return nil, fmt.Errorf("ocr job not found")
-	}
-	if job.Status != "failed" {
-		return &AnalyzeQuestionResult{JobID: job.JobID, QuestionID: id, Status: job.Status}, nil
-	}
-	job.Attempts = 0
-	if err := s.jobRepo.ResetForRetry(job); err != nil {
-		return nil, err
-	}
-	question.OCRStatus = "queued"
-	question.AnalysisStatus = "queued"
-	if err := s.questionRepo.Update(question); err != nil {
-		return nil, err
-	}
-	return &AnalyzeQuestionResult{JobID: job.JobID, QuestionID: id, Status: "queued"}, nil
-}
-
-func (s *QuestionService) failQuestion(questionID int64) {
-	question, err := s.questionRepo.GetByID(questionID)
-	if err != nil || question == nil {
-		return
-	}
-	question.AnalysisStatus = "failed"
-	_ = s.questionRepo.Update(question)
+	return &AnalyzeQuestionResult{JobID: job.JobID, QuestionID: id, Status: job.Status}, nil
 }
 
 func (s *QuestionService) GetLatestAnalysis(ctx context.Context, questionID int64) (*AnalysisDetail, error) {
@@ -923,9 +876,15 @@ func (s *QuestionService) ApplyTaxonomySuggestion(ctx context.Context, questionI
 	return s.GetQuestion(ctx, questionID)
 }
 
-func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, action string, params map[string]any) (*ai.AgentActionResponse, error) {
+func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, action string, params map[string]any, attemptID *int64) (*ai.AgentActionResponse, error) {
+	if action == "study_review" {
+		return s.runStudyReview(ctx, questionID, attemptID)
+	}
+	if attemptID != nil {
+		return nil, fmt.Errorf("practiceSessionQuestionId requires study_review")
+	}
 	switch action {
-	case "diagnose_mistake", "explain_alternative", "hint", "suggest_taxonomy", "generate_similar_question", "grade_subjective_answer", "study_review":
+	case "diagnose_mistake", "explain_alternative", "hint", "suggest_taxonomy", "generate_similar_question", "grade_subjective_answer":
 	default:
 		return nil, fmt.Errorf("unsupported agent action: %s", action)
 	}
@@ -939,10 +898,7 @@ func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, 
 	if s.aiClient == nil {
 		return nil, ErrAIUnavailable
 	}
-	analysis, analysisErr := s.analysisRepo.GetLatestByQuestionID(questionID)
-	if action == "study_review" && analysisErr != nil {
-		return nil, analysisErr
-	}
+	analysis, _ := s.analysisRepo.GetLatestByQuestionID(questionID)
 	var analysisPayload *ai.AnalysisPayload
 	if analysis != nil && !analysisIsStale(question, analysis) {
 		var payload ai.AnalysisPayload
@@ -957,20 +913,12 @@ func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, 
 		ReferenceAnswer: derefString(question.CorrectAnswer), ReferenceAnswerSource: "question.correctAnswer",
 		LatestAnswer: derefString(question.UserAnswer), Analysis: analysisPayload, ContentFingerprint: fingerprint, Version: fingerprint,
 	}
-	if action == "study_review" {
-		if question.AnalysisStale || question.AnalysisStatus == "needs_review" || (analysis != nil && analysisIsStale(question, analysis)) {
-			agentContext.Analysis = nil
-			agentContext.ReferenceAnswer = ""
-			agentContext.ReferenceAnswerSource = ""
-		}
-	} else {
-		categories, _ := s.listCategories(ctx)
-		tags, _ := s.listTags(ctx)
-		messages, _ := s.chatRepo.ListByQuestionID(questionID)
-		agentContext.CategoryCandidates = categoryNamesForAI(categories)
-		agentContext.TagCandidates = tagNames(tags)
-		agentContext.Conversation = toAIConversation(messages)
-	}
+	categories, _ := s.listCategories(ctx)
+	tags, _ := s.listTags(ctx)
+	messages, _ := s.chatRepo.ListByQuestionID(questionID)
+	agentContext.CategoryCandidates = categoryNamesForAI(categories)
+	agentContext.TagCandidates = tagNames(tags)
+	agentContext.Conversation = toAIConversation(messages)
 	actionClient := s.aiClient
 	if s.aiClientAsync != nil {
 		actionClient = s.aiClientAsync
@@ -981,26 +929,6 @@ func (s *QuestionService) RunAgentAction(ctx context.Context, questionID int64, 
 	})
 	if err != nil {
 		return nil, err
-	}
-	if action == "study_review" && resp.Status == "completed" {
-		latestQuestion, err := s.questionRepo.GetByID(questionID)
-		if err != nil {
-			return nil, err
-		}
-		if latestQuestion == nil {
-			return nil, ErrQuestionNotFound
-		}
-		latestAnalysis, err := s.analysisRepo.GetLatestByQuestionID(questionID)
-		if err != nil {
-			return nil, err
-		}
-		sameAnalysis := (analysis == nil && latestAnalysis == nil) ||
-			(analysis != nil && latestAnalysis != nil && analysis.ID == latestAnalysis.ID)
-		if !sameAnalysis || latestQuestion.AnalysisStale || latestQuestion.AnalysisStatus == "needs_review" || questionContentFingerprint(latestQuestion) != fingerprint {
-			resp.Status = "needs_input"
-			resp.Result = nil
-			resp.Warnings = []string{"review_context_changed"}
-		}
 	}
 	if s.proposalRepo != nil && (action == "generate_similar_question" || action == "grade_subjective_answer") && resp != nil && len(resp.Result) > 0 && (resp.Status == "completed" || resp.Status == "needs_review") {
 		var envelope struct {
@@ -1329,7 +1257,8 @@ func (s *QuestionService) runOCRObject(ctx context.Context, question *models.Que
 
 	question.OCRStatus = "processing"
 	job.ProcessingStage = "ocr"
-	if err := s.questionRepo.Update(question); err != nil {
+	beforeOCR := questionSurfaceFingerprint(question)
+	if err := s.questionRepo.UpdateFields(question.ID, map[string]any{"ocr_status": "processing"}); err != nil {
 		return err
 	}
 	// OCR may call a remote vision model and therefore belongs on the async
@@ -1368,19 +1297,40 @@ func (s *QuestionService) runOCRObject(ctx context.Context, question *models.Que
 		question.ParseSource = strings.TrimSpace(*resp.StructuredQuestion.Metadata.ExtractionMethod)
 	}
 	question.OCRStatus = "completed"
+	if missingPracticeStem(question.Stem, warnings) {
+		question.OCRStatus = "needs_review"
+	}
 	question.HasDiagram = resp.StructuredQuestion.HasDiagram
 	if resp.StructuredQuestion.SuggestedAnswer != "" {
 		answer := strings.TrimSpace(resp.StructuredQuestion.SuggestedAnswer)
 		question.CorrectAnswer = &answer
 	}
+	question.DiagramDescription = nil
 	if resp.StructuredQuestion.DiagramDescription != "" {
 		desc := strings.TrimSpace(resp.StructuredQuestion.DiagramDescription)
 		question.DiagramDescription = &desc
 	}
-	if err := s.questionRepo.Update(question); err != nil {
-		return err
-	}
-	if err := s.questionRepo.ReplaceOptions(question.ID, toQuestionOptions(question.ID, resp.StructuredQuestion.Options)); err != nil {
+	if err := s.questionRepo.Mutate(question.ID, func(current *models.Question, repo *repository.QuestionRepository) error {
+		if current.ParseSource == "manual_corrected" && questionSurfaceFingerprint(current) != beforeOCR {
+			current.OCRStatus = "completed"
+			current.RawOCRText = question.RawOCRText
+			*question = *current
+			return repo.Update(current)
+		}
+		question.Options = toQuestionOptions(question.ID, resp.StructuredQuestion.Options)
+		if err := repo.ReplaceOptions(question.ID, question.Options); err != nil {
+			return err
+		}
+		current.Stem, current.QuestionType, current.Options = question.Stem, question.QuestionType, question.Options
+		current.RawOCRText, current.StructureWarnings, current.StructureConfidence = question.RawOCRText, question.StructureWarnings, question.StructureConfidence
+		current.OCRStatus, current.ParseSource = question.OCRStatus, question.ParseSource
+		current.HasDiagram, current.DiagramDescription = question.HasDiagram, question.DiagramDescription
+		if current.ConfirmedAnswerFingerprint == "" || current.ConfirmedAnswerFingerprint != questionSurfaceFingerprint(current) {
+			current.CorrectAnswer = question.CorrectAnswer
+		}
+		*question = *current
+		return repo.Update(current)
+	}); err != nil {
 		return err
 	}
 	log.Printf("[task-worker] event=ocr.persisted job=%s question_id=%d trace_id=%s duration_ms=%d stem_len=%d options_count=%d", job.JobID, question.ID, traceID, time.Since(persistStartedAt).Milliseconds(), len([]rune(question.Stem)), len(resp.StructuredQuestion.Options))
@@ -1390,29 +1340,30 @@ func (s *QuestionService) runOCRObject(ctx context.Context, question *models.Que
 func toQuestionDetail(question *models.Question) *QuestionDetail {
 	warnings := parseWarnings(question.StructureWarnings)
 	return &QuestionDetail{
-		ID:                  question.ID,
-		Stem:                question.Stem,
-		QuestionType:        question.QuestionType,
-		CorrectAnswer:       question.CorrectAnswer,
-		UserAnswer:          question.UserAnswer,
-		OCRStatus:           question.OCRStatus,
-		AnalysisStatus:      question.AnalysisStatus,
-		AnalysisStale:       question.AnalysisStale,
-		SourceType:          question.SourceType,
-		RawOCRText:          question.RawOCRText,
-		StructureWarnings:   warnings,
-		StructureConfidence: question.StructureConfidence,
-		ParseSource:         question.ParseSource,
-		QualityStatus:       qualityStatus(warnings, question.StructureConfidence, question.ParseSource),
-		CategoryID:          question.CategoryID,
-		CategoryName:        categoryName(question.Category),
-		DiagramDescription:  question.DiagramDescription,
-		HasDiagram:          question.HasDiagram,
-		ImagePath:           question.ImagePath,
-		IsFavorited:         question.IsFavorited,
-		Options:             question.Options,
-		Assets:              question.Assets,
-		Tags:                question.Tags,
+		ID:                   question.ID,
+		Stem:                 question.Stem,
+		QuestionType:         normalizeQuestionType(question.QuestionType),
+		CorrectAnswer:        question.CorrectAnswer,
+		UserAnswer:           question.UserAnswer,
+		OCRStatus:            question.OCRStatus,
+		AnalysisStatus:       question.AnalysisStatus,
+		AnalysisStale:        question.AnalysisStale,
+		SourceType:           question.SourceType,
+		RawOCRText:           question.RawOCRText,
+		StructureWarnings:    warnings,
+		StructureConfidence:  question.StructureConfidence,
+		ParseSource:          question.ParseSource,
+		QualityStatus:        qualityStatus(warnings, question.StructureConfidence, question.ParseSource),
+		PracticeAvailability: practiceAvailability(question),
+		CategoryID:           question.CategoryID,
+		CategoryName:         categoryName(question.Category),
+		DiagramDescription:   question.DiagramDescription,
+		HasDiagram:           question.HasDiagram,
+		ImagePath:            question.ImagePath,
+		IsFavorited:          question.IsFavorited,
+		Options:              question.Options,
+		Assets:               question.Assets,
+		Tags:                 question.Tags,
 	}
 }
 
@@ -1603,7 +1554,9 @@ func questionSurfaceFingerprint(question *models.Question) string {
 	data, _ := json.Marshal(struct {
 		Stem, Type, Answer string
 		Options            []option
-	}{question.Stem, question.QuestionType, derefString(question.CorrectAnswer), options})
+		HasDiagram         bool   `json:",omitempty"`
+		DiagramDescription string `json:",omitempty"`
+	}{question.Stem, question.QuestionType, derefString(question.CorrectAnswer), options, question.HasDiagram, derefString(question.DiagramDescription)})
 	digest := sha256.Sum256(data)
 	return fmt.Sprintf("sha256:%x", digest[:])
 }
@@ -1697,7 +1650,7 @@ func hasObviousStructureIssue(questionType string, options []models.QuestionOpti
 		return false
 	}
 	if len(options) == 0 {
-		return true
+		return questionType != models.QuestionTypeTrueFalse
 	}
 	keys := make(map[string]bool)
 	maxKey := byte('A')

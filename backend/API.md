@@ -148,6 +148,7 @@ Go 调 Python 时保证 `question.warnings` 即使为空也序列化为 `[]`，�
 * Go 会先创建批次、题目占位记录和批次明细。
 * 每个文件先保存为独立对象并创建 OCR Job，由 `TASK_WORKER_COUNT` 个数据库 worker 按队列处理。
 * 单个文件 OCR 完成后会自动触发解析。
+* 单文件校验或存储失败会在批次明细中返回 `status=failed`、`processingStage=upload` 和 `error`。同批有效文件继续处理。可通过每个成功接收的 `questionId` 查询题面。
 
 ### 2.3 查询批量导入状态
 
@@ -193,6 +194,15 @@ Go 调 Python 时保证 `question.warnings` 即使为空也序列化为 `[]`，�
 
 响应：`QuestionDetail[]`。
 
+列表和详情的 `practiceAvailability` 由 Go 根据 OCR 状态、题干、选项及结构化告警计算。上传请求返回后即可继续导入。
+
+| 值 | 页面操作 |
+| --- | --- |
+| `recognizing` | 显示识别进度 |
+| `ready` | 可以加入练习，解析可继续在后台运行 |
+| `calibrate` | 打开原图对照校准，修复缺失的选项或题干 |
+| `failed` | 有已保存原图的 OCR 任务可重试识别 |
+
 ### 2.5 题目详情
 
 `GET /api/v1/questions/{id}`
@@ -203,6 +213,7 @@ Go 调 Python 时保证 `question.warnings` 即使为空也序列化为 `[]`，�
 * `stem`
 * `questionType`
 * `correctAnswer`
+* `referenceAnswer`、`referenceAnswerSource`。详情在有可用依据时返回参考值和来源（`manual` 或 `analysis`）。`correctAnswer` 仍可包含供校准的识别候选。
 * `userAnswer`
 * `ocrStatus`
 * `analysisStatus`
@@ -540,7 +551,11 @@ Python 只负责生成该字段，不直接写入业务库。`categoryName` 只�
 
 `GET /api/v1/practice-sessions`
 
-响应：当前实例中的练习会话列表。
+省略 `status` 返回全部会话。`?status=in_progress` 返回可续做的练习，`?status=submitted` 返回已交卷的练习。结果按创建时间降序排列，同一创建时间按会话 ID 降序排列。没有匹配项时返回空数组，传入不支持的状态值返回 HTTP 400 和 `INVALID_STATUS`。
+
+每个会话返回题量 `totalCount`、已保存非空答案的题数 `answeredCount`、已判对错的题数 `gradedCount` 和答对数 `correctCount`。未作答和已跳过的题均不计入 `answeredCount`。统计正确率使用已交卷会话的答对总数除以已判题总数。分母为零时页面显示「—」。
+
+未交卷时，`totalCount` 按剩余题目计算。练习中的题全部删除后，该会话从续做列表消失；通过原链接打开详情会得到空数组 `questions: []`。作答和跳过接口仍使用详情中的原始 `orderIndex`。
 
 ### 7.3 做题会话详情
 
@@ -611,9 +626,11 @@ Python 只负责生成该字段，不直接写入业务库。`categoryName` 只�
 
 行为：
 
-* 计算每题 `isCorrect`。
-* 将会话状态更新为 `submitted`。
-* 返回结果详情。
+* Go 对照出题时保存的题面。显式 `PATCH /questions/{id}` 提交的非空 `correctAnswer` 绑定到该版本，优先用于判分。仅编辑题面后，原有答案需要重新确认。可用 AI 依据来自已完成、指纹匹配的最新解析。冲突的 AI 答案不能覆盖有效的人工确认。
+* 题面变化、缺少有效客观题答案或答案标号无法映射到选项时，保存作答并返回 `status=gradingStatus=needs_review`。该题的 `isCorrect`、`score`、`maxScore` 和参考答案省略。记录练习时间，保留错题次数、连对、掌握度和复习日期。
+* 有有效依据的客观题跳过仍按零分计。主观题作答沿用 `manual_required`。
+* 会话、明细及学习状态在一个事务内提交。对同一会话再次交卷返回已保存结果，写入失败可原请求重试。
+* 交卷以尚存的题目为准。题目全部删除后提交返回 HTTP 400 和 `SUBMIT_FAILED`。
 
 响应：做题结果。
 
@@ -634,8 +651,17 @@ Python 只负责生成该字段，不直接写入业务库。`categoryName` 只�
 * `totalCount`
 * `correctCount`
 * `scorePercent`
+* `gradedCount`
 * `createdAt`
 * `questions`
+
+每个结果明细的 `id` 标识这一次作答，`question.id` 标识题目。新记录展示当时的题面及判分参考答案。在已交卷结果中，`previousAnswer` 提供上次作答，`mistakeReason` 提供本题已有错因，`reviewWarning` 提示历史依据需核对。进行中的会话只返回本轮作答和题面。`scorePercent` 保留已有按分值计算的百分制契约。
+
+旧题优先使用能核实的来源。原有手工题或人工接纳的相似题，在没有解析记录、没有过期标记且答案有效时，沿用题目答案。缺少图示版本信息的历史解析需重新核对。来源不明的图片识别候选可通过校准确认。已交卷会话保留交卷时的题量、答对数和已判题数。尚无已判题数快照的旧记录按现存判定明细重算答对数和已判题数。所有明细已删除时结果返回 `questions: []`。缺少题面快照的历史记录只显示已有成绩和作答，并提示核对。
+
+### 7.8 今日复习
+
+`GET /api/v1/recommendations/practice` 的五组推荐都只选当前可作答的题目。`today_review` 组的 `totalCount` 表示满足 `next_review_at <= 当前时间` 的全部题数，包含仍需识别或校准的题目。`count` 和 `questionIds` 表示本轮可开始的练习，按到期时间、题目 ID 排序，最多 8 道。若全部到期题均暂不可练，`totalCount` 保留总数，`count` 为 0，`questionIds` 为空数组。统计页按该组的 ID 创建练习。
 
 ## 8. 任务状态
 
@@ -703,7 +729,7 @@ Python 只负责生成该字段，不直接写入业务库。`categoryName` 只�
 }
 ```
 
-Go 根据题目、作答、最新解析、必要对话和现有分类/标签候选构建上下文，再调用 Python `/internal/v1/agent/actions`。前端不直连 Python。动作仅允许 `diagnose_mistake`、`explain_alternative`、`hint`、`suggest_taxonomy`；Python 返回类型化结果和 `completed` / `needs_input` / `needs_review` / `failed` 状态。
+Go 根据所选动作构建题目上下文并调用 Python `/internal/v1/agent/actions`。本接口支持 `diagnose_mistake`、`explain_alternative`、`hint`、`suggest_taxonomy`、`generate_similar_question`、`grade_subjective_answer` 和 `study_review`。Python 返回动作对应的结果和 `completed` / `needs_input` / `needs_review` / `failed` 状态。练习页的主观题评分建议使用下文的练习明细接口。
 
 `diagnose_mistake` 的成功结果包含 `mistakeReason`、`reasonType`、`evidence`、`weaknessTags`、`reviewAdvice`、`uncertainties`。Go 仅在证据充分且题目内容指纹未变化时写入学习状态，不修改掌握度、正确率、错题次数、连续答对和复习日期。AI 失败时保留旧值。
 
@@ -749,12 +775,12 @@ Python 侧动作契约、错误结构和 multipart 解析示例见 `ai-service/R
 
 ### 复盘教练
 
-`POST /api/v1/questions/{id}/agent-actions` 接收 `{"action":"study_review"}`。Go 从当前题目读取题干、最近作答、参考答案和可用解析，通过现有内部 Agent 接口请求 Python。若解析已过期或待复核，需要先更新解析。该动作只返回复盘计划，保存通过下方笔记接口完成。
+`POST /api/v1/questions/{id}/agent-actions` 接收 `{"action":"study_review"}`。此形式使用工作台作答。练习结果页发送 `{"action":"study_review","practiceSessionQuestionId":31}`。Go 校验明细属于本题且会话已交卷，读取持久化的该次答案与可用依据后调用同一个 Python 流程。明细不存在、跨题或尚未交卷返回 HTTP 404 和 `PRACTICE_ATTEMPT_NOT_FOUND`。生成期间会复核证据版本。
 
 | 状态 | 响应 |
 | --- | --- |
 | `completed` | `result` 含 `reviewFocus`、`evidence: [{source, quote}]`、`reviewSteps`、`selfCheckQuestion`、`selfCheckCriteria`。引用来源为 `question`、`attempt`、`reference_answer` 或 `analysis`。 |
-| `needs_input` | `warnings` 含 `missing_question_stem`、`missing_user_answer`、`missing_review_basis` 或 `review_context_changed`。题目、作答或解析在生成期间变更时返回最后一种，需重新发起。 |
+| `needs_input` | `missing_question_stem`、`missing_user_answer`、`missing_review_basis` 表示缺少材料。`attempt_basis_changed` 表示该次作答的题面或参考依据已变化，`missing_attempt_snapshot` 表示旧明细缺少快照，需要先核对。`review_context_changed` 表示生成期间依据更新。 |
 | 上游失败 | 沿用 Agent 错误信封。引用或格式修复仍失败时，错误消息含上游代码 `INVALID_OUTPUT`。 |
 
 ### 单题笔记

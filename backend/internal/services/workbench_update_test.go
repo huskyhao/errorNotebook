@@ -77,6 +77,12 @@ func TestSurfaceFingerprintAndAnalysisValidity(t *testing.T) {
 	if !analysisIsStale(q, a) {
 		t.Fatal("changed surface accepted as current")
 	}
+	q.Options[0].Content = "内容"
+	q.HasDiagram = true
+	q.DiagramDescription = ptrString("依赖箭头由甲指向乙")
+	if !analysisIsStale(q, a) {
+		t.Fatal("changed diagram accepted as current")
+	}
 }
 
 func TestNotesPersistenceIsolationIdempotencyAndConflicts(t *testing.T) {

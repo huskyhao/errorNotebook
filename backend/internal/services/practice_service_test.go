@@ -44,7 +44,7 @@ func TestGradePracticeAnswerSubjectiveRequiresManualReview(t *testing.T) {
 
 	for _, questionType := range questionTypes {
 		t.Run(questionType, func(t *testing.T) {
-			grade := gradePracticeAnswer(models.Question{QuestionType: questionType}, &answer, "answered")
+			grade := gradePracticeAnswer(models.Question{QuestionType: questionType}, &answer, "answered", "")
 			if grade.IsCorrect != nil {
 				t.Fatalf("subjective grade IsCorrect = %v, want nil", *grade.IsCorrect)
 			}

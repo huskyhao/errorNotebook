@@ -118,5 +118,9 @@ func (r *JobRepository) ResetForRetry(job *models.Job) error {
 	job.ErrorCode = nil
 	job.ErrorMessage = nil
 	job.ProcessingStage = "queued"
-	return r.Update(job)
+	if err := r.Update(job); err != nil {
+		return err
+	}
+	return r.db.Model(&models.BatchImportItem{}).Where("job_id = ?", job.JobID).
+		Updates(map[string]any{"status": "queued", "processing_stage": "queued", "error_msg": nil}).Error
 }

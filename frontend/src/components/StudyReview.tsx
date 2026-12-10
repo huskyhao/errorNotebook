@@ -10,11 +10,13 @@ const sourceLabels = {
   analysis: 'AI 解析',
 };
 
-const reviewMessages: Record<string, string> = {
+export const reviewMessages: Record<string, string> = {
   missing_question_stem: '请先校准题干。',
   missing_user_answer: '请先提交本题作答。',
   missing_review_basis: '请先生成或更新本题解析。',
   review_context_changed: '题目、作答或解析已更新，请重新生成复盘。',
+  missing_attempt_snapshot: '这条历史作答缺少当时的题面和参考依据，请先核对。',
+  attempt_basis_changed: '作答时的题面或参考依据已变化，请核对后重新作答。',
 };
 
 function reviewAsMarkdown(plan: StudyReviewPlan): string {
@@ -27,8 +29,9 @@ function reviewAsMarkdown(plan: StudyReviewPlan): string {
   ].join('\n\n');
 }
 
-export default function StudyReview({ question, hidden, onSaveExcerpt }: {
-  question: QuestionItem;
+export default function StudyReview({ question, hidden, onSaveExcerpt, practiceSessionQuestionId }: {
+  question: Pick<QuestionItem, 'id' | 'userAnswer'>;
+  practiceSessionQuestionId?: number;
   hidden: boolean;
   onSaveExcerpt?: (message: ChatMessage) => void;
 }) {
@@ -49,7 +52,7 @@ export default function StudyReview({ question, hidden, onSaveExcerpt }: {
     setError('');
     try {
       const response = await requestJson<AgentActionResponse<StudyReviewPlan>>(`/questions/${question.id}/agent-actions`, {
-        method: 'POST', body: JSON.stringify({ action: 'study_review' }), signal: controller.signal,
+        method: 'POST', body: JSON.stringify({ action: 'study_review', practiceSessionQuestionId }), signal: controller.signal,
       });
       if (controller.signal.aborted) return;
       if (response.action === 'study_review' && response.questionId === question.id && response.status === 'completed' && response.result) {
@@ -71,7 +74,7 @@ export default function StudyReview({ question, hidden, onSaveExcerpt }: {
       <header className="study-review-header">
         <h3>复盘教练</h3>
         <button type="button" className="text-button is-highlight" disabled={!hasAnswer || pending} onClick={generate}>
-          {pending ? '生成中…' : plan ? '重新生成' : error ? '重试复盘' : '生成复盘'}
+          {pending ? '生成中…' : plan ? '重新生成' : error ? '重试复盘' : practiceSessionQuestionId ? '复盘这次作答' : '生成复盘'}
         </button>
       </header>
       {!hasAnswer ? <p className="section-meta">{reviewMessages.missing_user_answer}</p> : null}

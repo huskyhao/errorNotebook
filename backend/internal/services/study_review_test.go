@@ -56,14 +56,14 @@ func TestStudyReviewUsesCurrentEvidenceAndRejectsChangedAttempt(t *testing.T) {
 	t.Cleanup(server.Close)
 	s.aiClient = ai.NewClient(server.URL, 5*time.Second)
 
-	response, err := s.RunAgentAction(context.Background(), q.ID, "study_review", nil)
+	response, err := s.RunAgentAction(context.Background(), q.ID, "study_review", nil, nil)
 	if err != nil || response.Status != "needs_input" || len(response.Result) != 0 || len(response.Warnings) != 1 || response.Warnings[0] != "review_context_changed" {
 		t.Fatalf("outdated attempt returned a plan: %+v, %v", response, err)
 	}
 	if err := db.Model(&models.Question{}).Where("id = ?", q.ID).Update("analysis_stale", true).Error; err != nil {
 		t.Fatal(err)
 	}
-	response, err = s.RunAgentAction(context.Background(), q.ID, "study_review", nil)
+	response, err = s.RunAgentAction(context.Background(), q.ID, "study_review", nil, nil)
 	if err != nil || response.Status != "needs_input" || len(response.Warnings) != 1 || response.Warnings[0] != "missing_review_basis" {
 		t.Fatalf("unexpected stale evidence response: %+v, %v", response, err)
 	}

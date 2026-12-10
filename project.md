@@ -50,7 +50,7 @@ PDF 上传、试卷拆题、批次校对与整卷作答已经从当前 MVP 页�
 
 优先完成“单题导入/创建 → 作答 → AI 解析 → 追问 → 错因归纳 → 复习推荐 → 科学练习”的稳定闭环。
 
-MVP 保留八类题型：`single_choice`、`multiple_choice`、`true_false`、`fill_blank`、`subjective`、`short_answer`、`essay`、`calculation`。客观题与可精确匹配的填空题进行基础自动判分；主观题、简答题、论述题和计算题进入待批改状态。
+MVP 保留八类题型（`single_choice`、`multiple_choice`、`true_false`、`fill_blank`、`subjective`、`short_answer`、`essay`、`calculation`）。Go 依据当前题面有效的人工确认答案或已核实版本的解析判客观题。缺少依据时保留作答并标记待核对。主观题、简答题、论述题和计算题进入待批改状态。练习明细保存出题时的题面和交卷时的依据，用于重看成绩、复盘指定作答及到期重做。
 
 ## 第二阶段目标
 

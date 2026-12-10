@@ -359,8 +359,9 @@ func (h *QuestionHandler) ApplyTaxonomySuggestion(c *gin.Context) {
 }
 
 type runAgentActionRequest struct {
-	Action string         `json:"action" binding:"required"`
-	Params map[string]any `json:"params"`
+	PracticeSessionQuestionID *int64         `json:"practiceSessionQuestionId"`
+	Action                    string         `json:"action" binding:"required"`
+	Params                    map[string]any `json:"params"`
 }
 
 func (h *QuestionHandler) RunAgentAction(c *gin.Context) {
@@ -373,8 +374,12 @@ func (h *QuestionHandler) RunAgentAction(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	result, err := h.questionService.RunAgentAction(c.Request.Context(), id, req.Action, req.Params)
+	result, err := h.questionService.RunAgentAction(c.Request.Context(), id, req.Action, req.Params, req.PracticeSessionQuestionID)
 	if err != nil {
+		if errors.Is(err, services.ErrAttemptNotFound) {
+			response.Error(c, http.StatusNotFound, "PRACTICE_ATTEMPT_NOT_FOUND", "未找到属于本题的已交卷作答")
+			return
+		}
 		if errors.Is(err, services.ErrQuestionNotFound) {
 			response.Error(c, http.StatusNotFound, "QUESTION_NOT_FOUND", "question not found")
 			return

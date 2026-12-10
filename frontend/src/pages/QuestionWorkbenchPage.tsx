@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { requestJson, buildConversation } from '../utils';
 import type { QuestionItem, AnalysisItem, ChatMessage, TagItem, CategoryTreeNode, BatchImportResult, BatchProgress, JobItem, OptionItem, LearningState, AgentActionName, AgentActionResponse } from '../types';
+import { uploadImages, queuedQuestion, watchQuestion, watchBatch } from '../features/import/questionImport';
 import TopBar from '../components/TopBar';
 import SideNavigation from '../components/SideNavigation';
 import QuestionSidebar from '../components/QuestionSidebar';
@@ -21,16 +22,6 @@ const DETAIL_DEFAULT = 420;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
-}
-
-function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(resolve, ms);
-    signal.addEventListener('abort', () => {
-      window.clearTimeout(timer);
-      reject(new DOMException('aborted', 'AbortError'));
-    }, { once: true });
-  });
 }
 
 function normalizeDraftOptions(options: OptionItem[]): OptionItem[] {
@@ -102,6 +93,10 @@ export default function QuestionWorkbenchPage() {
   const [tagFilter, setTagFilter] = useState<number | null>(null);
   const [favoritedFilter, setFavoritedFilter] = useState(false);
   const [reviewFilter, setReviewFilter] = useState(false);
+  const uploadController = useRef<AbortController | null>(null);
+  const editingRef = useRef(false);
+  useEffect(() => { editingRef.current = editing; }, [editing]);
+  const openCalibration = searchParams.get('calibrate') === '1';
   const initialLoadDone = useRef(false);
   const taxonomyLoadVersion = useRef(0);
   const selectedQuestionIdRef = useRef<number | null>(null);
@@ -109,8 +104,11 @@ export default function QuestionWorkbenchPage() {
 
   useEffect(() => {
     selectedQuestionIdRef.current = selectedQuestion?.id ?? null;
-    setEditing(false); setNotesOpen(false); setNoteExcerpt(null);
-  }, [selectedQuestion?.id]);
+    setEditing(!!selectedQuestion?.id && selectedQuestion.id === routeQuestionId && openCalibration);
+    setNotesOpen(false); setNoteExcerpt(null);
+  }, [selectedQuestion?.id, routeQuestionId, openCalibration]);
+
+  useEffect(() => () => { uploadController.current?.abort(); lifecyclePollRef.current?.controller.abort(); }, []);
 
   useEffect(() => {
     const previousQuestionId = selectedQuestion?.id ?? null;
@@ -132,71 +130,43 @@ export default function QuestionWorkbenchPage() {
 
   function mergePolledQuestion(question: QuestionItem) {
     if (selectedQuestionIdRef.current !== question.id) return;
-    setSelectedQuestion((prev) => (prev?.id === question.id ? { ...prev, ...question } : question));
-    setQuestions((prev) => prev.map((item) => (item.id === question.id ? { ...item, ...question } : item)));
+    setSelectedQuestion(question);
+    setQuestions((prev) => prev.map((item) => (item.id === question.id ? question : item)));
+    if (editingRef.current) return;
     setDraftStem(question.stem);
     setDraftAnswer(question.correctAnswer ?? '');
     setDraftQuestionType(question.questionType);
     setDraftOptions([...(question.options ?? [])].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)));
   }
 
-  async function pollQuestionLifecycle(questionId: number, jobId: string) {
+  async function pollQuestionLifecycle(questionId: number, jobId?: string) {
     const key = `question:${questionId}:${jobId}`;
     if (lifecyclePollRef.current?.key === key) return;
     stopLifecyclePolling();
     const controller = new AbortController();
     lifecyclePollRef.current = { key, controller };
-    const startedAt = Date.now();
-    const maxWaitMs = 5 * 60 * 1000;
-    let delayMs = 1200;
-    let networkFailures = 0;
     try {
-      while (!controller.signal.aborted && Date.now() - startedAt < maxWaitMs) {
-        try {
-          const q = await requestJson<QuestionItem>(`/questions/${questionId}`, { signal: controller.signal });
-          networkFailures = 0;
-          if (selectedQuestionIdRef.current !== questionId) return;
-          mergePolledQuestion(q);
-          if (q.analysisStale && q.analysisStatus === 'pending') {
-            const job = await requestJson<JobItem>(`/jobs/${jobId}`, { signal: controller.signal }).catch(() => null);
-            if (job && ['completed', 'needs_review', 'failed'].includes(job.status)) return;
-          }
-          if (q.ocrStatus === 'needs_review' && !q.stem.trim()) {
-            setError('题干待校准');
-            return;
-          }
-          if (q.analysisStatus === 'completed' || q.analysisStatus === 'needs_review') {
-            const [analysisResult, messages] = await Promise.all([
-              requestJson<AnalysisItem>(`/questions/${questionId}/analysis`, { signal: controller.signal }).catch(() => null),
-              requestJson<ChatMessage[]>(`/questions/${questionId}/chat`, { signal: controller.signal }).catch(() => []),
-            ]);
-            if (selectedQuestionIdRef.current !== questionId) return;
-            setAnalysis(analysisResult);
-            setChatMessages(messages.length > 0 ? messages : buildConversation(q, analysisResult));
-            return;
-          }
-          if (q.ocrStatus === 'failed' || q.analysisStatus === 'failed') {
-            const job = await requestJson<JobItem>(`/jobs/${jobId}`, { signal: controller.signal }).catch(() => null);
-            const fallback = q.ocrStatus === 'failed' ? '识别失败，请重试或校准' : '解析失败，请重试';
-            setError(job?.errorMessage ? `${fallback}：${job.errorMessage}` : fallback);
-            return;
-          }
-          await waitWithAbort(delayMs, controller.signal);
-          delayMs = 1200;
-        } catch (err) {
-          if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
-          networkFailures += 1;
-          if (networkFailures >= 6) {
-            setError('获取进度失败，请重试');
-            return;
-          }
-          await waitWithAbort(Math.min(8000, delayMs * 2), controller.signal);
-          delayMs = Math.min(8000, delayMs * 2);
-        }
+      const q = await watchQuestion(questionId, jobId, controller.signal, mergePolledQuestion);
+      if (!q || selectedQuestionIdRef.current !== questionId) return;
+      if (q.ocrStatus === 'failed' || q.analysisStatus === 'failed') {
+        const job = jobId ? await requestJson<JobItem>(`/jobs/${jobId}`, { signal: controller.signal }).catch(() => null) : null;
+        const fallback = q.ocrStatus === 'failed' ? '识别失败，请重试或校准' : '解析失败，请重试';
+        if (!controller.signal.aborted) setError(job?.errorMessage ? `${fallback}：${job.errorMessage}` : fallback);
+      } else if (q.analysisStatus === 'completed' || q.analysisStatus === 'needs_review') {
+        const [result, messages] = await Promise.all([
+          requestJson<AnalysisItem>(`/questions/${questionId}/analysis`, { signal: controller.signal }).catch(() => null),
+          requestJson<ChatMessage[]>(`/questions/${questionId}/chat`, { signal: controller.signal }).catch(() => []),
+        ]);
+        if (controller.signal.aborted || selectedQuestionIdRef.current !== questionId) return;
+        setAnalysis(result);
+        setChatMessages(messages.length ? messages : buildConversation(q, result));
+      } else if (!q.stem.trim()) {
+        setError('题干待校准');
       }
-      if (!controller.signal.aborted) setError('解析超时，请重试');
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '获取进度失败');
     } finally {
-      if (lifecyclePollRef.current?.key === key) lifecyclePollRef.current = null;
+      if (lifecyclePollRef.current?.controller === controller) lifecyclePollRef.current = null;
     }
   }
 
@@ -217,7 +187,7 @@ export default function QuestionWorkbenchPage() {
       setQuestions(items);
       const routedQuestion = routeQuestionId ? items.find((item) => item.id === routeQuestionId) : null;
       if (routedQuestion) {
-        setSelectedQuestion(routedQuestion);
+        setSelectedQuestion(prev => prev?.id === routedQuestion.id ? prev : routedQuestion);
       } else if (selectedQuestion && !items.some((item) => item.id === selectedQuestion.id)) {
         // A refresh or filter change must not silently open the first question.
         // Keep the workbench empty until the user explicitly selects one.
@@ -251,6 +221,10 @@ export default function QuestionWorkbenchPage() {
     if (version !== detailLoadVersion.current || selectedQuestionIdRef.current !== questionId) return;
     setAnalysis(analysisResult);
     setChatMessages(messages.length > 0 ? messages : buildConversation(detail, analysisResult));
+    if (!lifecyclePollRef.current && (detail.practiceAvailability === 'recognizing' ||
+      (detail.ocrStatus === 'completed' && ['queued', 'processing'].includes(detail.analysisStatus) && detail.sourceType === 'image'))) {
+      void pollQuestionLifecycle(questionId);
+    }
   }
 
   async function loadTaxonomy() {
@@ -304,92 +278,54 @@ export default function QuestionWorkbenchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeQuestionId]);
 
-  async function uploadImages<T>(path: string, formData: FormData): Promise<T> {
+  async function handleImport(files: File[]) {
+    if (!files.length || uploadController.current) return;
+    stopLifecyclePolling();
+    setError('');
+    const controller = new AbortController();
+    uploadController.current = controller;
     setImporting(true);
     try {
-      return await requestJson<T>(path, { method: 'POST', body: formData });
-    } finally {
-      // The upload button owns only the HTTP upload, not OCR or analysis.
-      setImporting(false);
-    }
-  }
-
-  async function handleImport(files: File[]) {
-    if (!files.length) return;
-    stopLifecyclePolling();
-    setAnalysis(null);
-    setChatMessages([]);
-    setError('');
-    try {
-      const formData = new FormData();
-      formData.append('sourceType', 'image');
-      if (files.length === 1) {
-        formData.append('file', files[0]);
-        const result = await uploadImages<{ jobId: string; questionId: number; status: string }>('/questions/import', formData);
-        const placeholder: QuestionItem = {
-          id: result.questionId, stem: '', questionType: 'subjective',
-          ocrStatus: result.status || 'queued', analysisStatus: 'queued',
-          sourceType: 'image', isFavorited: false, options: [], qualityStatus: 'needs_review',
-        };
-        // The first poll can resolve before React's selection effect runs.
-        selectedQuestionIdRef.current = placeholder.id;
-        setSelectedQuestion(placeholder);
-        setQuestions((prev) => [placeholder, ...prev.filter((item) => item.id !== placeholder.id)]);
-        void pollQuestionLifecycle(result.questionId, result.jobId);
-      } else {
-        files.forEach((file) => formData.append('files', file));
-        const result = await uploadImages<BatchImportResult>('/questions/batch-import', formData);
+      const result = await uploadImages(files, controller.signal);
+      if (controller.signal.aborted) return;
+      if ('batchId' in result) {
         void pollBatchLifecycle(result);
+      } else {
+        const question = queuedQuestion(result.questionId);
+        selectedQuestionIdRef.current = question.id;
+        setAnalysis(null);
+        setChatMessages([]);
+        setSelectedQuestion(question);
+        setQuestions(prev => [question, ...prev.filter(item => item.id !== question.id)]);
+        void pollQuestionLifecycle(question.id, result.jobId);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '上传失败');
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '上传失败');
+    } finally {
+      uploadController.current = null;
+      if (!controller.signal.aborted) setImporting(false);
     }
   }
 
   async function pollBatchLifecycle(result: BatchImportResult) {
-    const batchKey = `batch:${result.batchId}`;
     const controller = new AbortController();
-    lifecyclePollRef.current = { key: batchKey, controller };
-    setBatchProgress({ ...result, completed: 0, failed: 0 });
-    let delayMs = 1500;
-    let failures = 0;
-    const startedAt = Date.now();
+    lifecyclePollRef.current = { key: `batch:${result.batchId}`, controller };
     try {
-      while (!controller.signal.aborted && Date.now() - startedAt < 5 * 60 * 1000) {
-        try {
-          const batch = await requestJson<BatchImportResult>(`/batch-imports/${result.batchId}`, { signal: controller.signal });
-          if (controller.signal.aborted) return;
-          failures = 0;
-          const completed = batch.questions.filter((q) => ['completed', 'needs_review'].includes(q.status)).length;
-          const failed = batch.questions.filter((q) => q.status === 'failed').length;
-          setBatchProgress({ ...batch, completed: completed + failed, failed });
-          if (completed + failed === batch.total) {
-            lifecyclePollRef.current = null;
-            setBatchProgress(null);
-            await loadQuestions();
-            const firstSuccess = batch.questions.find((q) => ['completed', 'needs_review'].includes(q.status));
-            if (firstSuccess?.questionId) await loadQuestionDetail(firstSuccess.questionId);
-            if (failed > 0) setError(`${failed}/${batch.total} 张导入失败`);
-            return;
-          }
-          await waitWithAbort(delayMs, controller.signal);
-          delayMs = 1500;
-        } catch {
-          if (controller.signal.aborted) return;
-          failures += 1;
-          if (failures >= 6) {
-            setError('获取进度失败，请重试');
-            return;
-          }
-          await waitWithAbort(delayMs, controller.signal);
-          delayMs = Math.min(8000, delayMs * 2);
-        }
-      }
-      if (!controller.signal.aborted) setError('批量处理超时');
-    } catch {
-      // Cancellation also rejects the backoff wait.
+      // List accepted questions immediately, including while analysis is queued.
+      const pending = result.questions.filter(item => item.questionId).map(item => queuedQuestion(item.questionId!));
+      setQuestions(prev => [...pending, ...prev.filter(q => !pending.some(item => item.id === q.id))]);
+      const batch = await watchBatch(result, controller.signal, setBatchProgress);
+      if (!batch) return;
+      await loadQuestions();
+      if (controller.signal.aborted) return;
+      const first = batch.questions.find(item => item.questionId && item.status !== 'failed');
+      if (first?.questionId) await loadQuestionDetail(first.questionId);
+      const failed = batch.questions.filter(item => item.status === 'failed');
+      if (failed.length && !controller.signal.aborted) setError(`${failed.length}/${batch.total} 张导入失败`);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '获取批次进度失败');
     } finally {
-      if (lifecyclePollRef.current?.key === batchKey) {
+      if (lifecyclePollRef.current?.controller === controller) {
         lifecyclePollRef.current = null;
         setBatchProgress(null);
       }
@@ -513,7 +449,7 @@ export default function QuestionWorkbenchPage() {
     }
   }
 
-  async function handleSaveQuestion() {
+  async function handleSaveQuestion(confirmAnswer: boolean) {
     if (!selectedQuestion || saveLock.current) return;
     saveLock.current = true;
     const questionId = selectedQuestion.id;
@@ -525,7 +461,7 @@ export default function QuestionWorkbenchPage() {
         body: JSON.stringify({
           stem: draftStem,
           questionType: draftQuestionType,
-          correctAnswer: draftAnswer,
+          correctAnswer: confirmAnswer || draftAnswer !== (selectedQuestion.correctAnswer ?? '') ? draftAnswer : undefined,
           options: normalizeDraftOptions(draftOptions),
         }),
       });

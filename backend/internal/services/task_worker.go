@@ -90,9 +90,7 @@ func (s *QuestionService) processOCRJob(ctx context.Context, job *models.Job) er
 	if err := s.runOCRObject(ctx, question, job); err != nil {
 		return err
 	}
-	if ocrTaskStatus(question) == "needs_review" && strings.TrimSpace(question.Stem) == "" {
-		question.OCRStatus = "needs_review"
-		_ = s.questionRepo.Update(question)
+	if question.OCRStatus == "needs_review" {
 		job.ProcessingStage = "needs_review"
 		_ = s.jobRepo.Update(markJobNeedsReview(job))
 		s.updateBatchItem(job.JobID, "needs_review", "needs_review", "")
@@ -184,7 +182,14 @@ func (s *QuestionService) processAnalysisJob(ctx context.Context, job *models.Jo
 			if current.AnalysisStatus == "" {
 				current.AnalysisStatus = "completed"
 			}
-			if answer != "" {
+			previous, err := repo.LatestAnalysis(current.ID)
+			if err != nil {
+				return err
+			}
+			if hasConfirmedAnswer(current, previous) {
+				current.ConfirmedAnswerFingerprint = questionSurfaceFingerprint(current)
+			} else if answer != "" {
+				current.ConfirmedAnswerFingerprint = ""
 				current.CorrectAnswer = &answer
 			}
 			current.AnalysisStale = false
@@ -350,7 +355,7 @@ func (s *QuestionService) failOrRetryJob(job *models.Job, err error) {
 	if job.JobType == "ocr" {
 		s.markQuestionOCRFailed(job.QuestionID)
 	} else if job.JobType == "analyze" {
-		s.failQuestion(job.QuestionID)
+		_ = s.questionRepo.UpdateFields(job.QuestionID, map[string]any{"analysis_status": "failed"})
 	}
 	s.updateBatchItem(job.JobID, "failed", "failed", message)
 	s.updateBatchItemByQuestion(job.QuestionID, "failed", "failed", message)

@@ -147,10 +147,23 @@ test('image calibration zoom, quality evidence, list/detail consistency and stal
   fireEvent.click(dialog.getByRole('button', { name: '保存校准' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   expect(screen.getByRole('heading', { name: '校准后题干' })).toBeInTheDocument();
+  const [, patch] = request.mock.calls.find(([path, init]) => path === '/questions/1' && init?.method === 'PATCH')!;
+  expect(JSON.parse(patch.body)).not.toHaveProperty('correctAnswer');
   expect(screen.getByRole('button', { name: /校准后题干/ })).toBeInTheDocument();
   expect(screen.getByText(/尚未基于当前题面更新/)).toBeInTheDocument();
   expect(hint).not.toHaveBeenCalled();
   expect(request.mock.calls.some(call => call[0].endsWith('/analyze'))).toBe(false);
+});
+
+test('explicit confirmation binds the displayed answer to the calibrated surface', async () => {
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+  const dialog = within(screen.getByRole('dialog', { name: '原图对照校准' }));
+  fireEvent.click(dialog.getByRole('checkbox', { name: '确认此答案适用于当前题面' }));
+  fireEvent.click(dialog.getByRole('button', { name: '保存校准' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  const [, patch] = request.mock.calls.find(([path, init]) => path === '/questions/1' && init?.method === 'PATCH')!;
+  expect(JSON.parse(patch.body).correctAnswer).toBe('A');
 });
 
 test('failed calibration keeps the draft and offers an inline error before retry', async () => {

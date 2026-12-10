@@ -1,21 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import TopBar from '../components/TopBar';
 import SideNavigation from '../components/SideNavigation';
 import { requestJson } from '../utils';
 import type { PracticeRecommendationGroup, PracticeSessionListItem, QuestionItem } from '../types';
 
-function isTodayOrPast(value?: string | null): boolean {
-  if (!value) return false;
-  const target = new Date(value);
-  if (Number.isNaN(target.getTime())) return false;
-  const today = new Date();
-  target.setHours(0, 0, 0, 0);
-  today.setHours(0, 0, 0, 0);
-  return target.getTime() <= today.getTime();
-}
-
 export default function StatsPage() {
+  const navigate = useNavigate();
+  const [starting, setStarting] = useState(false);
   const [questions, setQuestions] = useState<QuestionItem[]>([]);
   const [recommendations, setRecommendations] = useState<PracticeRecommendationGroup[]>([]);
   const [sessions, setSessions] = useState<PracticeSessionListItem[]>([]);
@@ -29,8 +21,8 @@ export default function StatsPage() {
       try {
         const [questionItems, recommendationItems, sessionItems] = await Promise.all([
           requestJson<QuestionItem[]>('/questions'),
-          requestJson<PracticeRecommendationGroup[]>('/recommendations/practice').catch(() => []),
-          requestJson<PracticeSessionListItem[]>('/practice-sessions').catch(() => []),
+          requestJson<PracticeRecommendationGroup[]>('/recommendations/practice'),
+          requestJson<PracticeSessionListItem[]>('/practice-sessions'),
         ]);
         setQuestions(questionItems);
         setRecommendations(recommendationItems);
@@ -61,16 +53,15 @@ export default function StatsPage() {
         weakTags.set(tag, (weakTags.get(tag) ?? 0) + 1);
       }
     }
-    const recentWrongIds = new Set(recommendations.find((item) => item.key === 'recent_wrong')?.questionIds ?? []);
-    const todayReviewIds = new Set(recommendations.find((item) => item.key === 'today_review')?.questionIds ?? []);
+    const todayReview = recommendations.find(item => item.key === 'today_review');
     const submitted = sessions.filter((session) => session.status === 'submitted');
-    const totalAttempts = submitted.reduce((sum, session) => sum + session.totalCount, 0);
+    const totalAttempts = submitted.reduce((sum, session) => sum + session.gradedCount, 0);
     const totalCorrect = submitted.reduce((sum, session) => sum + session.correctCount, 0);
-    const sortedSessions = [...submitted].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const sortedSessions = submitted.filter(s => s.gradedCount > 0).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     const recent = sortedSessions.slice(0, 3);
     const previous = sortedSessions.slice(3, 6);
     const rate = (items: PracticeSessionListItem[]) => {
-      const attempts = items.reduce((sum, session) => sum + session.totalCount, 0);
+      const attempts = items.reduce((sum, session) => sum + session.gradedCount, 0);
       return attempts ? items.reduce((sum, session) => sum + session.correctCount, 0) / attempts : null;
     };
     const recentRate = rate(recent);
@@ -79,8 +70,8 @@ export default function StatsPage() {
     return {
       practiced: questions.filter((q) => q.learningState?.lastPracticedAt).length,
       analyzed: questions.filter((q) => q.analysisStatus === 'completed').length,
-      todayReview: todayReviewIds.size || questions.filter((q) => isTodayOrPast(q.learningState?.nextReviewAt)).length,
-      recentWrong: recentWrongIds.size || questions.filter((q) => (q.learningState?.wrongCount ?? 0) > 0).length,
+      todayReview,
+      recentWrong: questions.filter((q) => (q.learningState?.wrongCount ?? 0) > 0).length,
       correctRate: totalAttempts ? totalCorrect / totalAttempts : null,
       recentRate,
       previousRate,
@@ -96,9 +87,24 @@ export default function StatsPage() {
     : `${stats.recentRate >= stats.previousRate ? '较前一阶段提升' : '较前一阶段回落'} ${Math.round(Math.abs(stats.recentRate - stats.previousRate) * 100)}%`;
   const insight = stats.weakTags[0]
     ? `基于已保存的 AI 错因归纳，当前最需要回看的知识点是「${stats.weakTags[0].name}」。`
-    : stats.todayReview > 0
-      ? `有 ${stats.todayReview} 道题达到复习时间，建议先完成今日复习。`
+    : (stats.todayReview?.count ?? 0) > 0
+      ? `有 ${stats.todayReview?.totalCount} 道题达到复习时间，建议先完成今日复习。`
       : '完成一次练习或使用“归纳错因”后，这里会形成更具体的学习洞察。';
+
+  async function startReview() {
+    const group = stats.todayReview;
+    if (!group?.count || starting) return;
+    setStarting(true);
+    try {
+      const session = await requestJson<{ id: number }>('/practice-sessions', { method: 'POST',
+        body: JSON.stringify({ name: group.title, questionIds: group.questionIds }) });
+      navigate(`/practice/${session.id}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建今日复习失败');
+    } finally {
+      setStarting(false);
+    }
+  }
 
   return (
     <div className="app-shell">
@@ -120,12 +126,16 @@ export default function StatsPage() {
             <div className="empty-state">暂无题目，导入单题并完成一次作答后这里会生成趋势反馈。</div>
           ) : null}
 
-          {!loading && questions.length > 0 ? (
+          {!loading ? (
             <>
               <section className="metric-grid">
                 <article className="metric-tile"><span>练习正确率</span><strong>{stats.correctRate == null ? '—' : `${Math.round(stats.correctRate * 100)}%`}</strong></article>
                 <article className="metric-tile"><span>已练习题目</span><strong>{stats.practiced}</strong></article>
-                <article className="metric-tile"><span>今日待复习</span><strong>{stats.todayReview}</strong></article>
+                <button type="button" className="metric-tile" onClick={startReview} disabled={!stats.todayReview?.count || starting}>
+                  <span>今日待复习</span><strong>{stats.todayReview?.totalCount ?? '—'}</strong>
+                  {!!stats.todayReview?.count && <span>本次推荐 {stats.todayReview.count} 道</span>}
+                  {!!stats.todayReview?.totalCount && !stats.todayReview.count && <span>到期题目暂不可作答</span>}
+                </button>
                 <article className="metric-tile"><span>最近答错</span><strong>{stats.recentWrong}</strong></article>
                 <article className="metric-tile"><span>已生成解析</span><strong>{stats.analyzed}</strong></article>
                 <article className="metric-tile"><span>练习趋势</span><strong className="metric-tile-small">{trendLabel}</strong></article>
@@ -156,6 +166,12 @@ export default function StatsPage() {
                 </article>
               </section>
 
+              {sessions.some(item => item.status === 'submitted') && <section className="insight-panel">
+                <h2>练习记录</h2>
+                {sessions.filter(item => item.status === 'submitted').map(item => (
+                  <p key={item.id}><Link to={`/practice/${item.id}`}>{item.name} · {new Date(item.createdAt).toLocaleString()} · {item.correctCount}/{item.gradedCount} 正确</Link></p>
+                ))}
+              </section>}
               <section className="insight-panel ai-insight-panel">
                 <div>
                   <h2>AI 学习洞察</h2>
