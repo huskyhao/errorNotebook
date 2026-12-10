@@ -51,15 +51,6 @@ type CreateSessionInput struct {
 	QuestionIDs []int64 `json:"questionIds"`
 }
 
-type PracticeSessionListItem struct {
-	ID           int64     `json:"id"`
-	Name         string    `json:"name"`
-	Status       string    `json:"status"`
-	TotalCount   int       `json:"totalCount"`
-	CorrectCount int       `json:"correctCount"`
-	CreatedAt    time.Time `json:"createdAt"`
-}
-
 type PracticeSessionDetail struct {
 	ID           int64                    `json:"id"`
 	Name         string                   `json:"name"`
@@ -84,10 +75,12 @@ type PracticeSessionQDetail struct {
 }
 
 type QuestionBrief struct {
-	ID           int64                   `json:"id"`
-	Stem         string                  `json:"stem"`
-	QuestionType string                  `json:"questionType"`
-	Options      []models.QuestionOption `json:"options"`
+	ID                 int64                   `json:"id"`
+	Stem               string                  `json:"stem"`
+	QuestionType       string                  `json:"questionType"`
+	Options            []models.QuestionOption `json:"options"`
+	HasDiagram         bool                    `json:"hasDiagram,omitempty"`
+	DiagramDescription string                  `json:"diagramDescription,omitempty"`
 }
 
 type PracticeSessionResult struct {
@@ -97,6 +90,7 @@ type PracticeSessionResult struct {
 	TotalCount   int                      `json:"totalCount"`
 	CorrectCount int                      `json:"correctCount"`
 	ScorePercent float64                  `json:"scorePercent"`
+	GradedCount  int                      `json:"gradedCount"`
 	CreatedAt    time.Time                `json:"createdAt"`
 	Questions    []PracticeSessionQResult `json:"questions"`
 }
@@ -107,6 +101,7 @@ type PracticeRecommendationGroup struct {
 	Reason      string  `json:"reason"`
 	QuestionIDs []int64 `json:"questionIds"`
 	Count       int     `json:"count"`
+	TotalCount  *int64  `json:"totalCount,omitempty"`
 }
 
 type PracticeSessionQResult struct {
@@ -114,6 +109,9 @@ type PracticeSessionQResult struct {
 	OrderIndex     int           `json:"orderIndex"`
 	UserAnswer     *string       `json:"userAnswer,omitempty"`
 	CorrectAnswer  *string       `json:"correctAnswer,omitempty"`
+	PreviousAnswer *string       `json:"previousAnswer,omitempty"`
+	MistakeReason  string        `json:"mistakeReason,omitempty"`
+	ReviewWarning  string        `json:"reviewWarning,omitempty"`
 	IsCorrect      *bool         `json:"isCorrect,omitempty"`
 	Status         string        `json:"status"`
 	Score          *float64      `json:"score,omitempty"`
@@ -136,7 +134,8 @@ func (s *PracticeService) CreateSession(input CreateSessionInput) (*PracticeSess
 		return nil, fmt.Errorf("questionIds must not be empty")
 	}
 
-	for _, qid := range input.QuestionIDs {
+	items := make([]models.PracticeSessionQuestion, 0, len(input.QuestionIDs))
+	for i, qid := range input.QuestionIDs {
 		q, err := s.questionRepo.GetByID(qid)
 		if err != nil {
 			return nil, fmt.Errorf("get question %d: %w", qid, err)
@@ -148,9 +147,11 @@ func (s *PracticeService) CreateSession(input CreateSessionInput) (*PracticeSess
 		if !models.IsSupportedQuestionType(questionType) {
 			return nil, fmt.Errorf("question %d has unsupported question type %s", qid, q.QuestionType)
 		}
-		if models.RequiresOptions(questionType) && len(q.Options) == 0 {
-			return nil, fmt.Errorf("question %d has no options for %s", qid, questionType)
+		if practiceAvailability(q) != "ready" {
+			return nil, fmt.Errorf("题目 %d 尚不可作答，请查看识别状态或校准题面", qid)
 		}
+		items = append(items, models.PracticeSessionQuestion{QuestionID: qid, OrderIndex: i, Status: "unanswered",
+			GradingStatus: "ungraded", QuestionSnapshot: briefQuestion(q).snapshot()})
 	}
 
 	name := input.Name
@@ -162,28 +163,14 @@ func (s *PracticeService) CreateSession(input CreateSessionInput) (*PracticeSess
 		Name:       name,
 		Status:     "in_progress",
 		TotalCount: len(input.QuestionIDs),
+		Questions:  items,
 	}
 
 	if err := s.practiceRepo.Create(session); err != nil {
 		return nil, err
 	}
 
-	items := make([]models.PracticeSessionQuestion, len(input.QuestionIDs))
-	for i, qid := range input.QuestionIDs {
-		items[i] = models.PracticeSessionQuestion{
-			SessionID:     session.ID,
-			QuestionID:    qid,
-			OrderIndex:    i,
-			Status:        "unanswered",
-			GradingStatus: "ungraded",
-		}
-	}
-
-	if err := s.practiceRepo.CreateQuestions(items); err != nil {
-		return nil, err
-	}
-
-	return s.buildDetail(session.ID, false)
+	return s.GetSession(session.ID)
 }
 
 func (s *PracticeService) GetSession(sessionID int64) (*PracticeSessionDetail, error) {
@@ -195,128 +182,116 @@ func (s *PracticeService) GetSession(sessionID int64) (*PracticeSessionDetail, e
 		return nil, nil
 	}
 
-	includeAnswers := session.Status == "submitted"
-	return s.buildDetail(sessionID, includeAnswers)
+	return buildDetail(session), nil
 }
 
-func (s *PracticeService) ListSessions() ([]PracticeSessionListItem, error) {
-	sessions, err := s.practiceRepo.List()
-	if err != nil {
-		return nil, err
-	}
-
-	result := make([]PracticeSessionListItem, len(sessions))
-	for i, s := range sessions {
-		result[i] = PracticeSessionListItem{
-			ID:           s.ID,
-			Name:         s.Name,
-			Status:       s.Status,
-			TotalCount:   s.TotalCount,
-			CorrectCount: s.CorrectCount,
-			CreatedAt:    s.CreatedAt,
-		}
-	}
-	return result, nil
+func (s *PracticeService) ListSessions(status string) ([]models.PracticeSessionListItem, error) {
+	return s.practiceRepo.List(status)
 }
 
 func (s *PracticeService) AnswerQuestion(sessionID int64, orderIndex int, userAnswer string) error {
-	session, err := s.practiceRepo.GetByID(sessionID)
-	if err != nil {
-		return err
-	}
-	if session == nil {
-		return fmt.Errorf("session not found")
-	}
-	if session.Status != "in_progress" {
-		return fmt.Errorf("session is not in progress")
-	}
-	if orderIndex < 0 || orderIndex >= session.TotalCount {
-		return fmt.Errorf("invalid order index: %d", orderIndex)
-	}
-
-	item, err := s.practiceRepo.FindQuestion(sessionID, orderIndex)
-	if err != nil {
-		return err
-	}
-	if item == nil {
-		return fmt.Errorf("question not found in session")
-	}
-
-	item.UserAnswer = &userAnswer
-	item.Status = "answered"
-	return s.practiceRepo.UpdateQuestion(item)
+	return s.saveAttempt(sessionID, orderIndex, &userAnswer, "answered")
 }
 
 func (s *PracticeService) SkipQuestion(sessionID int64, orderIndex int) error {
-	session, err := s.practiceRepo.GetByID(sessionID)
-	if err != nil {
-		return err
-	}
-	if session == nil {
-		return fmt.Errorf("session not found")
-	}
-	if session.Status != "in_progress" {
-		return fmt.Errorf("session is not in progress")
-	}
+	return s.saveAttempt(sessionID, orderIndex, nil, "skipped")
+}
 
-	item, err := s.practiceRepo.FindQuestion(sessionID, orderIndex)
-	if err != nil {
-		return err
-	}
-	if item == nil {
-		return fmt.Errorf("question not found in session")
-	}
-
-	item.Status = "skipped"
-	item.UserAnswer = nil
-	return s.practiceRepo.UpdateQuestion(item)
+func (s *PracticeService) saveAttempt(sessionID int64, orderIndex int, answer *string, status string) error {
+	return s.practiceRepo.WithLockedSession(sessionID, func(session *models.PracticeSession, tx *repository.PracticeSessionRepository) error {
+		if session.Status != "in_progress" {
+			return fmt.Errorf("session is not in progress")
+		}
+		item, err := tx.FindQuestion(sessionID, orderIndex)
+		if err != nil {
+			return err
+		}
+		if item == nil {
+			return fmt.Errorf("question not found in session")
+		}
+		if item.QuestionSnapshot == nil {
+			q, err := tx.GetQuestionByID(item.QuestionID)
+			if err != nil {
+				return err
+			}
+			if q == nil {
+				return ErrQuestionNotFound
+			}
+			item.QuestionSnapshot = briefQuestion(q).snapshot()
+		}
+		item.Status, item.UserAnswer = status, answer
+		return tx.UpdateQuestion(item)
+	})
 }
 
 func (s *PracticeService) SubmitSession(sessionID int64) (*PracticeSessionResult, error) {
-	session, err := s.practiceRepo.GetByID(sessionID)
+	err := s.practiceRepo.WithLockedSession(sessionID, func(session *models.PracticeSession, tx *repository.PracticeSessionRepository) error {
+		if session.Status == "submitted" {
+			return nil
+		}
+		items, err := tx.ListQuestionsBySession(sessionID)
+		if err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			return fmt.Errorf("练习中的题目已全部删除")
+		}
+		// Overlapping sessions acquire learning-state locks in the same order.
+		sort.SliceStable(items, func(i, j int) bool { return items[i].QuestionID < items[j].QuestionID })
+		graded, correct := 0, 0
+		now := time.Now()
+		for i := range items {
+			item := &items[i]
+			latest, err := tx.LatestAnalysis(item.QuestionID)
+			if err != nil {
+				return err
+			}
+			q := &item.Question
+			evidence := currentPracticeEvidence(q, latest)
+			presented := presentedQuestion(item)
+			sameSurface := item.QuestionSnapshot != nil && presented.fingerprint() == briefQuestion(q).fingerprint()
+			if !sameSurface {
+				evidence = practiceEvidence{}
+			} else {
+				item.ReviewBasisFingerprint = evidence.fingerprint(presented)
+			}
+			grade := gradePracticeAnswer(*q, item.UserAnswer, item.Status, evidence.answer)
+			if !sameSurface && item.UserAnswer != nil {
+				grade = pendingPracticeGrade("作答时的题面需要核对。")
+			}
+			if evidence.answer != "" && grade.Status != "needs_review" {
+				item.ReferenceAnswer = &evidence.answer
+			}
+			item.PreviousAnswer, err = tx.PreviousAnswer(q)
+			if err != nil {
+				return err
+			}
+			item.IsCorrect, item.Status = grade.IsCorrect, grade.Status
+			item.Score, item.MaxScore = grade.Score, grade.MaxScore
+			item.GradingStatus, item.GradingComment = grade.GradingStatus, grade.Comment
+			if grade.IsCorrect != nil {
+				graded++
+				if *grade.IsCorrect {
+					correct++
+				}
+			}
+			if err := tx.UpdateQuestion(item); err != nil {
+				return err
+			}
+			if err := tx.UpdateLearning(q.ID, func(state *models.QuestionLearningState) {
+				applyPracticeGradeToLearningState(state, grade, now)
+			}); err != nil {
+				return err
+			}
+		}
+		session.TotalCount = len(items)
+		session.Status, session.CorrectCount, session.GradedCount = "submitted", correct, &graded
+		return tx.Update(session)
+	})
 	if err != nil {
 		return nil, err
 	}
-	if session == nil {
-		return nil, fmt.Errorf("session not found")
-	}
-	if session.Status != "in_progress" {
-		return nil, fmt.Errorf("session already submitted")
-	}
-
-	items, err := s.practiceRepo.ListQuestionsBySession(sessionID)
-	if err != nil {
-		return nil, err
-	}
-
-	correctCount := 0
-	for i := range items {
-		item := &items[i]
-		grade := gradePracticeAnswer(item.Question, item.UserAnswer, item.Status)
-		item.IsCorrect = grade.IsCorrect
-		item.Status = grade.Status
-		item.Score = grade.Score
-		item.MaxScore = grade.MaxScore
-		item.GradingStatus = grade.GradingStatus
-		item.GradingComment = grade.Comment
-		if grade.IsCorrect != nil && *grade.IsCorrect {
-			correctCount++
-		}
-		if err := s.practiceRepo.UpdateQuestion(item); err != nil {
-			return nil, err
-		}
-		if s.learningRepo != nil {
-			_ = s.updateLearningAfterPractice(item.Question.ID, grade, time.Now())
-		}
-	}
-
-	session.Status = "submitted"
-	session.CorrectCount = correctCount
-	if err := s.practiceRepo.Update(session); err != nil {
-		return nil, err
-	}
-
-	return s.buildResult(session)
+	return s.GetSessionResults(sessionID)
 }
 
 func (s *PracticeService) GetPracticeRecommendations(now time.Time) ([]PracticeRecommendationGroup, error) {
@@ -324,23 +299,26 @@ func (s *PracticeService) GetPracticeRecommendations(now time.Time) ([]PracticeR
 	if s.learningRepo == nil {
 		return nil, fmt.Errorf("learning state repository unavailable")
 	}
-	due, err := s.learningRepo.DueForReview(now, limit)
+	ready := func(q *models.Question) bool {
+		return models.IsSupportedQuestionType(normalizeQuestionType(q.QuestionType)) && practiceAvailability(q) == "ready"
+	}
+	due, totalDue, err := s.learningRepo.DueForReview(now, limit, ready)
 	if err != nil {
 		return nil, err
 	}
-	recentWrong, err := s.learningRepo.RecentWrong(limit)
+	recentWrong, err := s.learningRepo.RecentWrong(limit, ready)
 	if err != nil {
 		return nil, err
 	}
-	weakStates, err := s.learningRepo.WithWeaknessTags(limit)
+	weakStates, err := s.learningRepo.WithWeaknessTags(limit, ready)
 	if err != nil {
 		return nil, err
 	}
-	newQuestions, err := s.learningRepo.NewQuestions(limit)
+	newQuestions, err := s.learningRepo.NewQuestions(limit, ready)
 	if err != nil {
 		return nil, err
 	}
-	mixedQuestions, err := s.learningRepo.MixedQuestions(limit)
+	mixedQuestions, err := s.learningRepo.MixedQuestions(limit, ready)
 	if err != nil {
 		return nil, err
 	}
@@ -351,22 +329,15 @@ func (s *PracticeService) GetPracticeRecommendations(now time.Time) ([]PracticeR
 		weakReason = "围绕「" + weakTag + "」集中练习"
 	}
 
+	today := buildRecommendationGroup("today_review", "今日复习", "下次复习时间已到的题目", idsFromStates(due))
+	today.TotalCount = &totalDue
 	return []PracticeRecommendationGroup{
-		buildRecommendationGroup("today_review", "今日复习", "下次复习时间已到的题目", idsFromStates(due)),
+		today,
 		buildRecommendationGroup("recent_wrong", "最近错题", "按最近练习记录优先回看答错题", idsFromStates(recentWrong)),
 		buildRecommendationGroup("weak_points", "薄弱专项", weakReason, idsFromStates(weakStates)),
 		buildRecommendationGroup("new_questions", "新题巩固", "尚未练习或没有掌握记录的题目", idsFromQuestions(newQuestions)),
 		buildRecommendationGroup("mixed_random", "随机混合", "混合抽取题库题目，适合快速自测", idsFromQuestions(mixedQuestions)),
 	}, nil
-}
-
-func (s *PracticeService) updateLearningAfterPractice(questionID int64, grade practiceGrade, now time.Time) error {
-	state, err := s.learningRepo.Ensure(questionID)
-	if err != nil {
-		return err
-	}
-	applyPracticeGradeToLearningState(state, grade, now)
-	return s.learningRepo.Save(state)
 }
 
 func (s *PracticeService) GetSessionResults(sessionID int64) (*PracticeSessionResult, error) {
@@ -510,22 +481,35 @@ func practiceAnswerFingerprint(question *models.Question, answer string) string 
 	return fmt.Sprintf("sha256:%x", digest[:])
 }
 
-func (s *PracticeService) buildDetail(sessionID int64, includeAnswers bool) (*PracticeSessionDetail, error) {
-	session, err := s.practiceRepo.GetByID(sessionID)
-	if err != nil {
-		return nil, err
+func practiceSessionCounts(session *models.PracticeSession) (correct, graded int) {
+	if session.GradedCount != nil {
+		return session.CorrectCount, *session.GradedCount
 	}
-	if session == nil {
-		return nil, nil
+	for _, item := range session.Questions {
+		if item.IsCorrect == nil || (item.Status == "skipped" && item.MaxScore == nil) {
+			continue
+		}
+		graded++
+		if *item.IsCorrect {
+			correct++
+		}
 	}
+	return correct, graded
+}
 
+func buildDetail(session *models.PracticeSession) *PracticeSessionDetail {
+	correct, _ := practiceSessionCounts(session)
 	detail := &PracticeSessionDetail{
 		ID:           session.ID,
 		Name:         session.Name,
 		Status:       session.Status,
 		TotalCount:   session.TotalCount,
-		CorrectCount: session.CorrectCount,
+		CorrectCount: correct,
 		CreatedAt:    session.CreatedAt,
+		Questions:    make([]PracticeSessionQDetail, 0, len(session.Questions)),
+	}
+	if session.Status == "in_progress" {
+		detail.TotalCount = len(session.Questions)
 	}
 
 	for _, item := range session.Questions {
@@ -541,33 +525,20 @@ func (s *PracticeService) buildDetail(sessionID int64, includeAnswers bool) (*Pr
 			GradingComment: item.GradingComment,
 		}
 
-		qd.Question = &QuestionBrief{
-			ID:           item.Question.ID,
-			Stem:         item.Question.Stem,
-			QuestionType: item.Question.QuestionType,
-			Options:      item.Question.Options,
-		}
-
-		if includeAnswers {
-			qd.Question = &QuestionBrief{
-				ID:           item.Question.ID,
-				Stem:         item.Question.Stem,
-				QuestionType: item.Question.QuestionType,
-				Options:      item.Question.Options,
-			}
+		brief := presentedQuestion(&item)
+		qd.Question = &brief
+		if session.Status == "in_progress" && item.Status == "answered" && strings.TrimSpace(derefString(item.UserAnswer)) == "" {
+			qd.Status, qd.UserAnswer = "unanswered", nil
 		}
 
 		detail.Questions = append(detail.Questions, qd)
 	}
 
-	return detail, nil
+	return detail
 }
 
 func (s *PracticeService) buildResult(session *models.PracticeSession) (*PracticeSessionResult, error) {
-	items, err := s.practiceRepo.ListQuestionsBySession(session.ID)
-	if err != nil {
-		return nil, err
-	}
+	items := session.Questions
 
 	scorePercent := float64(0)
 	totalAutoScore := float64(0)
@@ -582,22 +553,27 @@ func (s *PracticeService) buildResult(session *models.PracticeSession) (*Practic
 		scorePercent = earnedAutoScore / totalAutoScore * 100
 	}
 
+	correct, graded := practiceSessionCounts(session)
 	result := &PracticeSessionResult{
 		ID:           session.ID,
 		Name:         session.Name,
 		Status:       session.Status,
 		TotalCount:   session.TotalCount,
-		CorrectCount: session.CorrectCount,
+		CorrectCount: correct,
+		GradedCount:  graded,
 		ScorePercent: scorePercent,
 		CreatedAt:    session.CreatedAt,
+		Questions:    make([]PracticeSessionQResult, 0, len(items)),
 	}
 
 	for _, item := range items {
+		brief := presentedQuestion(&item)
 		qr := PracticeSessionQResult{
 			ID:             item.ID,
 			OrderIndex:     item.OrderIndex,
 			UserAnswer:     item.UserAnswer,
-			CorrectAnswer:  item.Question.CorrectAnswer,
+			CorrectAnswer:  item.ReferenceAnswer,
+			PreviousAnswer: item.PreviousAnswer,
 			IsCorrect:      item.IsCorrect,
 			Status:         item.Status,
 			Score:          item.Score,
@@ -605,16 +581,31 @@ func (s *PracticeService) buildResult(session *models.PracticeSession) (*Practic
 			GradingStatus:  item.GradingStatus,
 			GradingComment: item.GradingComment,
 			Question: &QuestionFull{
-				ID:            item.Question.ID,
-				Stem:          item.Question.Stem,
-				QuestionType:  item.Question.QuestionType,
-				CorrectAnswer: item.Question.CorrectAnswer,
-				Options:       item.Question.Options,
+				ID:            item.QuestionID,
+				Stem:          brief.Stem,
+				QuestionType:  brief.QuestionType,
+				CorrectAnswer: item.ReferenceAnswer,
+				Options:       brief.Options,
 			},
+		}
+		if item.UserAnswer != nil {
+			latest, err := s.practiceRepo.LatestAnalysis(item.QuestionID)
+			if err != nil {
+				return nil, err
+			}
+			qr.ReviewWarning = attemptReviewWarning(&item, currentPracticeEvidence(&item.Question, latest), &item.Question)
+		}
+		if s.learningRepo != nil {
+			state, err := s.learningRepo.GetByQuestionID(item.QuestionID)
+			if err != nil {
+				return nil, err
+			}
+			if state != nil {
+				qr.MistakeReason = derefString(state.MistakeReason)
+			}
 		}
 		result.Questions = append(result.Questions, qr)
 	}
-
 	return result, nil
 }
 
@@ -627,9 +618,16 @@ type practiceGrade struct {
 	Comment       *string
 }
 
-func gradePracticeAnswer(question models.Question, userAnswer *string, currentStatus string) practiceGrade {
+func pendingPracticeGrade(reason string) practiceGrade {
+	return practiceGrade{Status: "needs_review", GradingStatus: "needs_review", Comment: &reason}
+}
+
+func gradePracticeAnswer(question models.Question, userAnswer *string, currentStatus, reference string) practiceGrade {
 	questionType := normalizeQuestionType(question.QuestionType)
 	if currentStatus == "skipped" || userAnswer == nil || strings.TrimSpace(*userAnswer) == "" {
+		if !validObjectiveReference(question, reference) {
+			return practiceGrade{Status: "skipped", GradingStatus: "ungraded"}
+		}
 		f := false
 		return practiceGrade{
 			IsCorrect:     &f,
@@ -652,10 +650,13 @@ func gradePracticeAnswer(question models.Question, userAnswer *string, currentSt
 		}
 	}
 
-	correct := false
-	if question.CorrectAnswer != nil {
-		correct = compareObjectiveAnswer(questionType, *userAnswer, *question.CorrectAnswer)
+	if practiceAvailability(&question) != "ready" {
+		return pendingPracticeGrade("请先核对题干和选项。")
 	}
+	if !validObjectiveReference(question, reference) {
+		return pendingPracticeGrade("作答已保存，请核对当前题面的参考答案。")
+	}
+	correct := compareObjectiveAnswer(questionType, *userAnswer, reference)
 	status := "wrong"
 	score := float64(0)
 	if correct {
@@ -674,7 +675,8 @@ func gradePracticeAnswer(question models.Question, userAnswer *string, currentSt
 func compareObjectiveAnswer(questionType string, userAnswer string, correctAnswer string) bool {
 	switch questionType {
 	case models.QuestionTypeSingleChoice:
-		return normalizeChoiceAnswer(userAnswer) == normalizeChoiceAnswer(correctAnswer)
+		keys := normalizeChoiceSet(userAnswer)
+		return len(keys) == 1 && keys[0] == normalizeChoiceAnswer(correctAnswer)
 	case models.QuestionTypeMultipleChoice:
 		return strings.Join(normalizeChoiceSet(userAnswer), ",") == strings.Join(normalizeChoiceSet(correctAnswer), ",")
 	case models.QuestionTypeTrueFalse:
@@ -712,7 +714,7 @@ func normalizeChoiceSet(value string) []string {
 		value = strings.Join(jsonItems, ",")
 	}
 	parts := strings.FieldsFunc(value, func(r rune) bool {
-		return r == ',' || r == '，' || r == ';' || r == '；' || r == ' ' || r == '\n' || r == '\t'
+		return r == ',' || r == '，' || r == '、' || r == ';' || r == '；' || r == ' ' || r == '\n' || r == '\t'
 	})
 	seen := map[string]struct{}{}
 	result := make([]string, 0, len(parts))
@@ -771,6 +773,9 @@ func ptrFloat(value float64) *float64 {
 
 func applyPracticeGradeToLearningState(state *models.QuestionLearningState, grade practiceGrade, now time.Time) {
 	state.LastPracticedAt = &now
+	if grade.Status == "needs_review" {
+		return
+	}
 	if grade.Status == "manual_required" || grade.IsCorrect == nil {
 		reviewAt := now.Add(24 * time.Hour)
 		state.NextReviewAt = &reviewAt

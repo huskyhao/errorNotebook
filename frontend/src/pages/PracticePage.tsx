@@ -1,15 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { questionTypeLabel, requestJson } from '../utils';
 import type {
-  QuestionItem, CategoryTreeNode, BatchImportResult, BatchProgress,
+  QuestionItem, CategoryTreeNode, BatchProgress,
   PracticeSessionDetail, PracticeSessionResult,
   PracticeRecommendationGroup,
-  GradeSuggestion,
+  GradeSuggestion, ChatMessage,
 } from '../types';
+import { queuedQuestion, uploadImages, watchBatch, watchQuestion } from '../features/import/questionImport';
 import TopBar from '../components/TopBar';
 import SideNavigation from '../components/SideNavigation';
 import MarkdownRenderer from '../components/MarkdownRenderer';
+import StudyReview, { reviewMessages } from '../components/StudyReview';
+import QuestionNotes from '../components/QuestionNotes';
+import UnfinishedPracticeSessions from '../components/UnfinishedPracticeSessions';
 
 type Phase = 'setup' | 'quiz' | 'results';
 
@@ -42,6 +46,14 @@ function toggleMultiAnswer(current: string | null | undefined, key: string): str
   return Array.from(parts).sort().join(',');
 }
 
+function resumeQuestionIndex(questions: PracticeSessionDetail['questions']): number {
+  for (const status of ['unanswered', 'skipped']) {
+    const index = questions.findIndex(item => item.status === status);
+    if (index !== -1) return index;
+  }
+  return Math.max(0, questions.length - 1);
+}
+
 export default function PracticePage() {
   const { sessionId } = useParams<{ sessionId?: string }>();
   const navigate = useNavigate();
@@ -56,12 +68,16 @@ export default function PracticePage() {
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
+  const trackers = useRef(new Map<string, AbortController>());
+  const listVersion = useRef(0);
   const [error, setError] = useState('');
   const [recommendations, setRecommendations] = useState<PracticeRecommendationGroup[]>([]);
   const [startingRecommendationKey, setStartingRecommendationKey] = useState<string | null>(null);
 
   // ---- Quiz state ----
   const [session, setSession] = useState<PracticeSessionDetail | null>(null);
+  const [quizBusy, setQuizBusy] = useState(false);
+  const sessionRequest = useRef<AbortController | null>(null);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [draftAnswers, setDraftAnswers] = useState<Record<number, string>>({});
 
@@ -69,20 +85,22 @@ export default function PracticePage() {
   const [results, setResults] = useState<PracticeSessionResult | null>(null);
   const [gradeSuggestions, setGradeSuggestions] = useState<Record<number, GradeSuggestion>>({});
   const [gradingOrder, setGradingOrder] = useState<number | null>(null);
+  const [noteDraft, setNoteDraft] = useState<{ itemId: number; excerpt: ChatMessage | null } | null>(null);
 
-  async function loadQuestions(categoryId: number | null = activeCategoryId) {
+  async function loadQuestions(categoryId: number | null, signal: AbortSignal) {
+    const version = ++listVersion.current;
     setLoading(true);
     setError('');
     try {
       const params = new URLSearchParams();
       if (categoryId) params.set('categoryId', String(categoryId));
       const qs = params.toString();
-      const items = await requestJson<QuestionItem[]>(`/questions${qs ? `?${qs}` : ''}`);
-      setAllQuestions(items);
+      const items = await requestJson<QuestionItem[]>(`/questions${qs ? `?${qs}` : ''}`, { signal });
+      if (!signal.aborted && version === listVersion.current) setAllQuestions(items);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载题目失败');
+      if (!signal.aborted && version === listVersion.current) setError(err instanceof Error ? err.message : '加载题目失败');
     } finally {
-      setLoading(false);
+      if (!signal.aborted && version === listVersion.current) setLoading(false);
     }
   }
 
@@ -105,37 +123,63 @@ export default function PracticePage() {
   }
 
   useEffect(() => {
-    loadQuestions();
-    loadCategories();
-    loadRecommendations();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const active = trackers.current;
+    setBatchProgress(null);
+    setImporting(false);
+    return () => {
+      active.forEach(controller => controller.abort());
+      active.clear();
+    };
+  }, [sessionId]);
 
   useEffect(() => {
-    loadQuestions(activeCategoryId);
+    if (!sessionId) { void loadCategories(); void loadRecommendations(); }
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (sessionId) return;
+    const controller = new AbortController();
+    loadQuestions(activeCategoryId, controller.signal);
+    return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCategoryId]);
+  }, [activeCategoryId, sessionId]);
 
   // Resume session if sessionId is in the URL
   useEffect(() => {
-    if (!sessionId) return;
-    const id = parseInt(sessionId, 10);
-    if (isNaN(id)) return;
-    requestJson<PracticeSessionDetail>(`/practice-sessions/${id}`)
-      .then((detail) => {
+    setSession(null);
+    setResults(null);
+    setError('');
+    setCurrentIndex(0);
+    setQuizBusy(false);
+    setDraftAnswers({});
+    setGradeSuggestions({});
+    setGradingOrder(null);
+    setNoteDraft(null);
+    if (!sessionId) { setPhase('setup'); return; }
+    const controller = new AbortController();
+    sessionRequest.current = controller;
+    const signal = controller.signal;
+    async function openSession() {
+      try {
+        const detail = await requestJson<PracticeSessionDetail>(`/practice-sessions/${sessionId}`, { signal });
+        if (signal.aborted) return;
         if (detail.status === 'submitted') {
-          return requestJson<PracticeSessionResult>(`/practice-sessions/${id}/results`).then((r) => {
-            setResults(r);
-            setPhase('results');
-          });
+          const result = await requestJson<PracticeSessionResult>(`/practice-sessions/${sessionId}/results`, { signal });
+          if (signal.aborted) return;
+          setSession(detail);
+          setResults(result);
+          setPhase('results');
         } else {
           setSession(detail);
+          setCurrentIndex(resumeQuestionIndex(detail.questions));
           setPhase('quiz');
         }
-      })
-      .catch(() => {
-        setError('加载做题会话失败');
-      });
+      } catch {
+        if (!signal.aborted) setError('加载做题会话失败');
+      }
+    }
+    void openSession();
+    return () => controller.abort();
   }, [sessionId]);
 
   // Filtered questions: all supported practice question types, then apply search
@@ -157,100 +201,87 @@ export default function PracticePage() {
   }
 
   function selectAll() {
-    setSelectedIds(new Set(filteredQuestions.map((q) => q.id)));
+    setSelectedIds(new Set(filteredQuestions.filter(q => q.practiceAvailability === 'ready').map(q => q.id)));
   }
 
   function deselectAll() {
     setSelectedIds(new Set());
   }
 
-  // ---- Import (reuses same logic as QuestionWorkbenchPage) ----
+  function trackQuestion(id: number, jobId?: string) {
+    const key = `question:${id}`;
+    if (trackers.current.has(key)) return;
+    const controller = new AbortController();
+    trackers.current.set(key, controller);
+    void watchQuestion(id, jobId, controller.signal, q => {
+      setAllQuestions(prev => prev.map(item => item.id === id ? q : item));
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '获取识别进度失败');
+    }).finally(() => { if (!controller.signal.aborted) trackers.current.delete(key); });
+  }
+
+  // Resume unfinished OCR when returning to the practice list.
+  useEffect(() => {
+    if (sessionId) return;
+    for (const q of allQuestions) {
+      if (q.practiceAvailability === 'recognizing') trackQuestion(q.id);
+    }
+  }, [allQuestions, sessionId]);
+
   async function handleImport(files: File[]) {
-    if (files.length === 0) return;
+    if (!files.length || trackers.current.has('upload')) return;
+    const controller = new AbortController();
+    trackers.current.set('upload', controller);
     setImporting(true);
     setError('');
-
-    if (files.length === 1) {
-      try {
-        const formData = new FormData();
-        formData.append('file', files[0]);
-        formData.append('sourceType', 'image');
-        const result = await requestJson<{ jobId: string; questionId: number; status: string }>('/questions/import', {
-          method: 'POST',
-          body: formData,
-        });
-        // Poll for completion
-        for (let i = 0; i < 60; i++) {
-          await new Promise((r) => setTimeout(r, 5000));
-          const q = await requestJson<QuestionItem>(`/questions/${result.questionId}`).catch(() => null);
-          if (!q) break;
-          if (q.analysisStatus === 'completed' || q.analysisStatus === 'failed') {
-            break;
+    try {
+      const result = await uploadImages(files, controller.signal);
+      if (controller.signal.aborted) return;
+      const items: { questionId?: number }[] = 'batchId' in result ? result.questions : [result];
+      const pending = items.filter(item => item.questionId).map(item => queuedQuestion(item.questionId!));
+      ++listVersion.current;
+      setLoading(false);
+      setAllQuestions(prev => [...pending, ...prev.filter(q => !pending.some(item => q.id === item.id))]);
+      pending.forEach(q => trackQuestion(q.id));
+      if ('batchId' in result) {
+        const batchController = new AbortController();
+        const key = `batch:${result.batchId}`;
+        trackers.current.set(key, batchController);
+        void watchBatch(result, batchController.signal, setBatchProgress).then(batch => {
+          if (!batch) return;
+          const failed = batch.questions.filter(item => item.status === 'failed');
+          if (failed.length) setError(`${failed.length}/${batch.total} 张导入失败 · ${failed.map(item => item.fileName).join('、')}`);
+        }).catch(err => {
+          if (!batchController.signal.aborted) setError(err instanceof Error ? err.message : '获取批次进度失败');
+        }).finally(() => {
+          if (!batchController.signal.aborted) {
+            trackers.current.delete(key);
+            setBatchProgress(prev => prev?.batchId === result.batchId ? null : prev);
           }
-        }
+        });
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '上传失败');
+    } finally {
+      if (!controller.signal.aborted) {
+        trackers.current.delete('upload');
         setImporting(false);
-        await loadQuestions();
-        return;
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '导入失败');
-        setImporting(false);
-        return;
       }
     }
+  }
 
-    // Batch import
+  async function retryOCR(id: number) {
+    const controller = new AbortController();
+    const key = `retry:${id}`;
+    if (trackers.current.has(key)) return;
+    trackers.current.set(key, controller);
     try {
-      const formData = new FormData();
-      for (const file of files) {
-        formData.append('files', file);
-      }
-      formData.append('sourceType', 'image');
-      const result = await requestJson<BatchImportResult>('/questions/batch-import', {
-        method: 'POST',
-        body: formData,
-      });
-      setBatchProgress({ ...result, completed: 0, failed: 0 });
-
-      let pollCount = 0;
-      const maxPollCount = 90;
-      const pollTimer = setInterval(async () => {
-        pollCount += 1;
-        try {
-          const batch = await requestJson<BatchImportResult>(`/batch-imports/${result.batchId}`);
-          const completed = batch.questions.filter((q) => q.status === 'completed' || q.status === 'needs_review').length;
-          const failed = batch.questions.filter((q) => q.status === 'failed').length;
-          const totalDone = completed + failed;
-          setBatchProgress({ ...batch, completed: totalDone, failed });
-
-          if (batch.questions.every((q) => q.status === 'completed' || q.status === 'failed' || q.status === 'needs_review')) {
-            clearInterval(pollTimer);
-            setImporting(false);
-            setBatchProgress(null);
-            await loadQuestions();
-            if (failed > 0) {
-              setError(`导入完成：${failed}/${batch.total} 个文件失败`);
-            }
-            return;
-          }
-
-          if (pollCount >= maxPollCount) {
-            clearInterval(pollTimer);
-            setImporting(false);
-            setBatchProgress(null);
-            await loadQuestions();
-            const stuck = batch.questions.filter((q) => q.status !== 'completed' && q.status !== 'failed' && q.status !== 'needs_review');
-            setError(`导入超时：${stuck.length}/${batch.total} 个文件仍未完成，请稍后刷新查看`);
-          }
-        } catch {
-          clearInterval(pollTimer);
-          setImporting(false);
-          setBatchProgress(null);
-          setError('获取批次进度失败');
-        }
-      }, 2000);
+      const job = await requestJson<{ jobId: string }>(`/questions/${id}/ocr/retry`, { method: 'POST', signal: controller.signal });
+      if (!controller.signal.aborted) trackQuestion(id, job.jobId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '批量导入失败');
-      setImporting(false);
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '重试识别失败');
+    } finally {
+      if (!controller.signal.aborted) trackers.current.delete(key);
     }
   }
 
@@ -263,9 +294,6 @@ export default function PracticePage() {
         method: 'POST',
         body: JSON.stringify({ questionIds: Array.from(selectedIds) }),
       });
-      setSession(detail);
-      setCurrentIndex(0);
-      setPhase('quiz');
       navigate(`/practice/${detail.id}`, { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : '创建做题会话失败');
@@ -281,9 +309,6 @@ export default function PracticePage() {
         method: 'POST',
         body: JSON.stringify({ name: group.title, questionIds: group.questionIds }),
       });
-      setSession(detail);
-      setCurrentIndex(0);
-      setPhase('quiz');
       navigate(`/practice/${detail.id}`, { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : '创建推荐练习失败');
@@ -293,72 +318,44 @@ export default function PracticePage() {
   }
 
   // ---- Quiz actions ----
-  async function submitAnswer(answer: string, autoAdvance = false) {
-    if (!session) return;
+  async function saveAnswer(sessionId: number, orderIndex: number, value: string | null, signal: AbortSignal) {
+    const answer = value?.trim() ? value : null;
+    const action = answer === null ? 'skip' : 'answer';
+    await requestJson(`/practice-sessions/${sessionId}/${action}`, {
+      method: 'POST', signal, body: JSON.stringify({ orderIndex, userAnswer: answer ?? undefined }),
+    });
+    if (signal.aborted) return;
+    setSession(prev => prev?.id === sessionId ? { ...prev, questions: prev.questions.map(q =>
+      q.orderIndex === orderIndex ? { ...q, userAnswer: answer, status: answer === null ? 'skipped' : 'answered' } : q) } : prev);
+    setDraftAnswers(prev => {
+      if (!(orderIndex in prev)) return prev;
+      const next = { ...prev };
+      delete next[orderIndex];
+      return next;
+    });
+  }
+
+  async function persistAnswer(answer: string | null, advance: boolean) {
+    const signal = sessionRequest.current?.signal;
+    if (!session || !signal || signal.aborted || quizBusy) return;
     const item = session.questions[currentIndex];
     if (!item) return;
+    setQuizBusy(true);
+    setError('');
     try {
-      await requestJson<{ status: string }>(`/practice-sessions/${session.id}/answer`, {
-        method: 'POST',
-        body: JSON.stringify({ orderIndex: item.orderIndex, userAnswer: answer }),
-      });
-      setSession((prev) => {
-        if (!prev) return prev;
-        const questions = [...prev.questions];
-        questions[currentIndex] = {
-          ...questions[currentIndex],
-          userAnswer: answer,
-          status: 'answered',
-        };
-        return { ...prev, questions };
-      });
+      await saveAnswer(session.id, item.orderIndex, answer, signal);
+      if (signal.aborted) return;
+      if (advance && currentIndex < session.questions.length - 1) setCurrentIndex(currentIndex + 1);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '提交答案失败');
-      return;
-    }
-    if (autoAdvance && currentIndex < session.questions.length - 1) {
-      setCurrentIndex((i) => i + 1);
+      if (!signal.aborted) setError(err instanceof Error ? err.message : '保存作答失败');
+    } finally {
+      if (!signal.aborted) setQuizBusy(false);
     }
   }
 
-  async function handleAnswer(optionKey: string) {
-    await submitAnswer(optionKey, true);
-  }
-
-  async function handleSaveDraftAnswer() {
-    if (!session) return;
-    const item = session.questions[currentIndex];
-    if (!item) return;
-    const answer = draftAnswers[item.orderIndex] ?? item.userAnswer ?? '';
-    await submitAnswer(answer, false);
-  }
-
-  async function handleSkip() {
-    if (!session) return;
-    const item = session.questions[currentIndex];
-    if (!item) return;
-    try {
-      await requestJson<{ status: string }>(`/practice-sessions/${session.id}/skip`, {
-        method: 'POST',
-        body: JSON.stringify({ orderIndex: item.orderIndex }),
-      });
-      setSession((prev) => {
-        if (!prev) return prev;
-        const questions = [...prev.questions];
-        questions[currentIndex] = {
-          ...questions[currentIndex],
-          userAnswer: null,
-          status: 'skipped',
-        };
-        return { ...prev, questions };
-      });
-      // Auto-advance to next question
-      if (currentIndex < session.questions.length - 1) {
-        setCurrentIndex((i) => i + 1);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '跳过失败');
-    }
+  function handleSaveDraftAnswer() {
+    const item = session?.questions[currentIndex];
+    if (item) void persistAnswer(draftAnswers[item.orderIndex] ?? item.userAnswer ?? '', false);
   }
 
   function goToQuestion(index: number) {
@@ -368,17 +365,30 @@ export default function PracticePage() {
     }
   }
 
-  async function handleSubmit() {
-    if (!session) return;
+  async function finishQuiz(action: 'pause' | 'submit') {
+    const signal = sessionRequest.current?.signal;
+    if (!session || !signal || signal.aborted || quizBusy) return;
+    setQuizBusy(true);
     setError('');
     try {
+      for (const [index, answer] of Object.entries(draftAnswers)) {
+        await saveAnswer(session.id, Number(index), answer, signal);
+        if (signal.aborted) return;
+      }
+      if (action === 'pause') {
+        handleReset();
+        return;
+      }
       const result = await requestJson<PracticeSessionResult>(`/practice-sessions/${session.id}/submit`, {
-        method: 'POST',
+        method: 'POST', signal,
       });
+      if (signal.aborted) return;
       setResults(result);
       setPhase('results');
     } catch (err) {
-      setError(err instanceof Error ? err.message : '提交失败');
+      if (!signal.aborted) setError(err instanceof Error ? err.message : action === 'pause' ? '保存练习失败' : '提交失败');
+    } finally {
+      if (!signal.aborted) setQuizBusy(false);
     }
   }
 
@@ -392,23 +402,27 @@ export default function PracticePage() {
   }
 
   async function requestGradeSuggestion(orderIndex: number) {
-    if (!session || !results) return;
+    const signal = sessionRequest.current?.signal;
+    if (!session || !results || !signal || signal.aborted) return;
     setGradingOrder(orderIndex); setError('');
     try {
-      const response = await requestJson<{ result?: GradeSuggestion; status: string }>(`/practice-sessions/${session.id}/questions/${orderIndex}/grade-suggestion`, { method: 'POST', body: JSON.stringify({ params: { maxScore: 10 } }) });
+      const response = await requestJson<{ result?: GradeSuggestion; status: string }>(`/practice-sessions/${session.id}/questions/${orderIndex}/grade-suggestion`, { method: 'POST', signal, body: JSON.stringify({ params: { maxScore: 10 } }) });
+      if (signal.aborted) return;
       if (!response.result) throw new Error('评分建议缺少结构化结果');
       setGradeSuggestions((prev) => ({ ...prev, [orderIndex]: response.result! }));
-    } catch (err) { setError(err instanceof Error ? err.message : '生成评分建议失败'); }
-    finally { setGradingOrder(null); }
+    } catch (err) { if (!signal.aborted) setError(err instanceof Error ? err.message : '生成评分建议失败'); }
+    finally { if (!signal.aborted) setGradingOrder(null); }
   }
 
   async function confirmGradeSuggestion(orderIndex: number) {
-    if (!session) return;
+    const signal = sessionRequest.current?.signal;
+    if (!session || !signal || signal.aborted) return;
     const suggestion = gradeSuggestions[orderIndex]; if (!suggestion) return;
     try {
-      await requestJson(`/practice-sessions/${session.id}/questions/${orderIndex}/grade-suggestion/confirm`, { method: 'POST', body: JSON.stringify({ proposalId: suggestion.proposalId }) });
+      await requestJson(`/practice-sessions/${session.id}/questions/${orderIndex}/grade-suggestion/confirm`, { method: 'POST', signal, body: JSON.stringify({ proposalId: suggestion.proposalId }) });
+      if (signal.aborted) return;
       setError('评分建议已由 Go 保存，仍请以人工确认结果为准。');
-    } catch (err) { setError(err instanceof Error ? err.message : '确认评分建议失败'); }
+    } catch (err) { if (!signal.aborted) setError(err instanceof Error ? err.message : '确认评分建议失败'); }
   }
 
   function renderAnswerInput(currentQ: PracticeSessionDetail['questions'][number]) {
@@ -427,7 +441,7 @@ export default function PracticePage() {
               <button
                 key={opt.key}
                 className={`option-card is-practice${isSelected ? ' is-selected' : ''}`}
-                onClick={() => handleAnswer(opt.key)}
+                onClick={() => persistAnswer(opt.key, true)}
               >
                 <span className="option-letter">{opt.key === 'true' ? '√' : '×'}</span>
                 <span>{opt.content}</span>
@@ -464,7 +478,7 @@ export default function PracticePage() {
       );
     }
 
-    if (questionType === 'single_choice' || q.options.length > 0) {
+    if (questionType === 'single_choice') {
       return (
         <div className="option-list">
           {q.options.map((opt) => {
@@ -473,7 +487,7 @@ export default function PracticePage() {
               <button
                 key={opt.key}
                 className={`option-card is-practice${isSelected ? ' is-selected' : ''}`}
-                onClick={() => handleAnswer(opt.key)}
+                onClick={() => persistAnswer(opt.key, true)}
               >
                 <span className="option-letter">{opt.key}</span>
                 <span>{opt.content}</span>
@@ -514,7 +528,10 @@ export default function PracticePage() {
   }
 
   // ---- Render: Setup Phase ----
-  if (phase === 'setup') {
+  if (sessionId && (phase === 'setup' || session?.id !== Number(sessionId) || (phase === 'results' && results?.id !== Number(sessionId)))) {
+    return <div className="empty-state">{error || '正在加载练习…'}</div>;
+  }
+  if (!sessionId) {
     return (
       <div className="app-shell">
         <TopBar onImport={handleImport} importing={importing} importProgress={batchProgress} />
@@ -525,6 +542,8 @@ export default function PracticePage() {
               <h1 className="section-title-heading">做题模式</h1>
               <p className="practice-setup-desc">面向当前行动：从错题生成练习，作答后回到单题工作台查看 AI 解析并继续追问。</p>
             </div>
+
+            <UnfinishedPracticeSessions />
 
             <div className="recommendation-strip">
               {recommendations.map((group) => (
@@ -586,9 +605,24 @@ export default function PracticePage() {
               <div className="practice-question-grid">
                 {filteredQuestions.map((q) => {
                   const isSelected = selectedIds.has(q.id);
+                  const calibrationLink = <Link className="text-button" to={`/?questionId=${q.id}&calibrate=1`}>原图对照校准</Link>;
+                  if (q.practiceAvailability !== 'ready') {
+                    return <article key={q.id} className="practice-select-card"><div>
+                      <strong>{q.stem || `导入题目 #${q.id}`}</strong>
+                      {q.practiceAvailability === 'recognizing' ? <p role="status">识别中</p> : <>
+                        <p>{q.practiceAvailability === 'failed' ? '识别失败' : '题干或选项需校准'}</p>
+                        {q.practiceAvailability === 'failed' && (q.imagePath
+                          ? <button type="button" className="text-button" onClick={() => retryOCR(q.id)}>重试识别</button>
+                          : <span>原图未保存，请重新导入图片。</span>)}
+                        {calibrationLink}
+                      </>}
+                    </div></article>;
+                  }
+                  const checkCode = q.structureWarnings?.includes('ocr_code_review_recommended');
+                  const checkMath = q.structureWarnings?.includes('ocr_math_layout_review_recommended');
                   return (
+                    <div key={q.id}>
                     <button
-                      key={q.id}
                       className={`practice-select-card${isSelected ? ' is-selected' : ''}`}
                       onClick={() => toggleQuestion(q.id)}
                     >
@@ -614,6 +648,10 @@ export default function PracticePage() {
                         </div>
                       </div>
                     </button>
+                    {(checkCode || checkMath) && <div className="section-meta">
+                      {[checkCode && '请核对代码符号', checkMath && '请核对公式上下标'].filter(Boolean).join('、')} · {calibrationLink}
+                    </div>}
+                    </div>
                   );
                 })}
               </div>
@@ -643,12 +681,15 @@ export default function PracticePage() {
 
     return (
       <div className="app-shell">
-        <TopBar onImport={handleImport} importing={false} />
+        <TopBar onImport={handleImport} importing={importing} importProgress={batchProgress} />
         <div className="practice-workspace">
           <SideNavigation />
           <div className="practice-question-area">
             {!currentQ ? (
-              <div className="empty-state">题目不存在</div>
+              <div className="empty-state">
+                <p>这份练习中的题目已删除。</p>
+                <Link className="text-button" to="/practice">返回做题页</Link>
+              </div>
             ) : (
               <div className="practice-question-card">
                 <div className="practice-quiz-progress">
@@ -659,7 +700,7 @@ export default function PracticePage() {
                 </div>
                 <div className="practice-question-header">
                   <span className="practice-question-num">
-                    第 {currentQ.orderIndex + 1} / {totalCount} 题
+                    第 {currentIndex + 1} / {totalCount} 题
                   </span>
                   <span className="tag tag--outline">{questionTypeLabel(currentQ.question.questionType)}</span>
                   {currentQ.status === 'skipped' && (
@@ -677,34 +718,40 @@ export default function PracticePage() {
                   <MarkdownRenderer content={currentQ.question.stem} />
                 </div>
 
-                {renderAnswerInput(currentQ)}
+                <fieldset className="practice-inputs" disabled={quizBusy} aria-label="本次作答">{renderAnswerInput(currentQ)}</fieldset>
 
                 <div className="practice-bottom-bar">
                   <div className="practice-nav-buttons">
                     <button
                       className="outline-button"
-                      disabled={currentIndex === 0}
+                      disabled={quizBusy || currentIndex === 0}
                       onClick={() => goToQuestion(currentIndex - 1)}
                     >
                       上一题
                     </button>
                     <button
                       className="outline-button"
-                      onClick={handleSkip}
+                      disabled={quizBusy}
+                      onClick={() => persistAnswer(null, true)}
                     >
                       跳过
                     </button>
                     <button
                       className="outline-button"
-                      disabled={currentIndex >= totalCount - 1}
+                      disabled={quizBusy || currentIndex >= totalCount - 1}
                       onClick={() => goToQuestion(currentIndex + 1)}
                     >
                       下一题
                     </button>
                   </div>
-                  <button className="primary-button" onClick={handleSubmit}>
-                    提交批改
-                  </button>
+                  <div className="practice-nav-buttons">
+                    <button type="button" className="outline-button" disabled={quizBusy} onClick={() => finishQuiz('pause')}>
+                      保存并退出
+                    </button>
+                    <button type="button" className="primary-button" disabled={quizBusy} onClick={() => finishQuiz('submit')}>
+                      提交批改
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -722,10 +769,10 @@ export default function PracticePage() {
                 return (
                   <button
                     key={q.orderIndex}
-                    className={`navigator-btn ${statusClass}`}
+                    className={`navigator-btn ${statusClass}`} disabled={quizBusy}
                     onClick={() => goToQuestion(idx)}
                   >
-                    {q.orderIndex + 1}
+                    {idx + 1}
                   </button>
                 );
               })}
@@ -752,7 +799,7 @@ export default function PracticePage() {
   if (phase === 'results' && results) {
     return (
       <div className="app-shell">
-        <TopBar onImport={handleImport} importing={false} />
+        <TopBar onImport={handleImport} importing={importing} importProgress={batchProgress} />
         <div className="practice-results-workspace">
           <SideNavigation />
           <div className="practice-results">
@@ -766,16 +813,16 @@ export default function PracticePage() {
                     stroke="var(--color-primary)"
                     strokeWidth="6"
                     strokeLinecap="round"
-                    strokeDasharray={`${(results.scorePercent / 100) * 327} 327`}
+                    strokeDasharray={`${results.gradedCount ? results.correctCount / results.gradedCount * 327 : 0} 327`}
                     transform="rotate(-90 60 60)"
                   />
                 </svg>
                 <div className="score-ring-text">
-                  <span className="score-ring-pct">{Math.round(results.scorePercent)}%</span>
+                  <span className="score-ring-pct">{results.gradedCount ? `${Math.round(100 * results.correctCount / results.gradedCount)}%` : '—'}</span>
                 </div>
               </div>
               <h2 className="results-heading">
-                {results.correctCount} / {results.totalCount} 正确
+                {results.correctCount} / {results.gradedCount} 正确
               </h2>
               <p className="results-sub">{results.name}</p>
             </div>
@@ -783,8 +830,8 @@ export default function PracticePage() {
             <div className="results-list">
               {results.questions.map((q) => (
                 <div
-                  key={q.orderIndex}
-                  className={`result-question-card${q.isCorrect ? ' is-correct' : ''}${q.status === 'skipped' ? ' is-skipped' : ''}`}
+                  key={q.id}
+                  className={`result-question-card${q.status === 'wrong' ? ' is-wrong' : ''}${q.isCorrect ? ' is-correct' : ''}${q.status === 'skipped' ? ' is-skipped' : ''}`}
                 >
                   <div className="result-question-header">
                     <span className="result-q-num">第 {q.orderIndex + 1} 题</span>
@@ -793,7 +840,9 @@ export default function PracticePage() {
                       <span className="tag" style={{ background: 'rgba(119,217,112,0.14)', color: 'var(--color-success)' }}>正确</span>
                     ) : q.status === 'skipped' ? (
                       <span className="tag" style={{ background: 'rgba(226,197,69,0.14)', color: 'var(--color-tertiary)' }}>已跳过</span>
-                    ) : q.status === 'manual_required' ? (
+                    ) : q.status === 'needs_review' ? (
+                      <span className="tag tag--review">待核对</span>
+                    ) : q.isCorrect == null ? (
                       <span className="tag" style={{ background: 'rgba(122,162,247,0.14)', color: 'var(--color-primary)' }}>待批改</span>
                     ) : (
                       <span className="tag" style={{ background: 'rgba(240,123,123,0.14)', color: '#f07b7b' }}>错误</span>
@@ -804,8 +853,8 @@ export default function PracticePage() {
                   </div>
                   <div className="result-answers">
                     {q.userAnswer && (
-                      <div className={`result-answer-row${!q.isCorrect ? ' is-wrong' : ''}`}>
-                        <span className="result-answer-label">你的答案：</span>
+                      <div className={`result-answer-row${q.isCorrect === false ? ' is-wrong' : ''}`}>
+                        <span className="result-answer-label">本次作答</span>
                         <strong>{q.userAnswer}</strong>
                       </div>
                     )}
@@ -825,7 +874,15 @@ export default function PracticePage() {
                         <span className="result-answer-label">{q.gradingComment}</span>
                       </div>
                     )}
+                    {q.previousAnswer && <div className="result-answer-row"><span>上次作答</span><strong>{q.previousAnswer}</strong></div>}
+                    {q.mistakeReason && <div className="result-answer-row"><span>已有错因</span><span>{q.mistakeReason}</span></div>}
                   </div>
+                  {q.reviewWarning ? <p className="structure-warning-panel">{reviewMessages[q.reviewWarning]}</p> : q.userAnswer ? (
+                    <StudyReview key={q.id} question={{ id: q.question.id, userAnswer: q.userAnswer }} practiceSessionQuestionId={q.id}
+                      hidden={false} onSaveExcerpt={excerpt => setNoteDraft({ itemId: q.id, excerpt })} />
+                  ) : null}
+                  {noteDraft?.itemId === q.id && <QuestionNotes key={q.id} questionId={q.question.id} excerpt={noteDraft.excerpt}
+                    onExcerptUsed={() => setNoteDraft({ itemId: q.id, excerpt: null })} />}
                   <div className="result-question-actions">
                     <Link className="text-button" to={`/?questionId=${q.question.id}`}>查看 AI 解析与追问</Link>
                     {['subjective', 'short_answer', 'essay', 'calculation'].includes(q.question.questionType) && q.userAnswer ? (

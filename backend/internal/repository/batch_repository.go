@@ -22,14 +22,13 @@ func (r *BatchRepository) CreateBatch(batch *models.BatchImport) error {
 	return nil
 }
 
-func (r *BatchRepository) CreateItems(items []models.BatchImportItem) error {
-	if len(items) == 0 {
-		return nil
-	}
-	if err := r.db.Create(&items).Error; err != nil {
-		return fmt.Errorf("create batch items: %w", err)
-	}
-	return nil
+func (r *BatchRepository) Enqueue(item *models.BatchImportItem, job *models.Job) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(item).Error; err != nil {
+			return err
+		}
+		return tx.Create(job).Error
+	})
 }
 
 func (r *BatchRepository) GetBatchByID(id int64) (*models.BatchImport, error) {

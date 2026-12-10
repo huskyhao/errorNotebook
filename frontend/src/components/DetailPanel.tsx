@@ -36,7 +36,7 @@ interface DetailPanelProps {
   setDraftQuestionType: (value: string) => void;
   draftOptions: OptionItem[];
   setDraftOptions: (value: OptionItem[]) => void;
-  onSaveQuestion: () => void;
+  onSaveQuestion: (confirmAnswer: boolean) => void;
   onRetryOCR: () => void;
   onRetryAnalysis: () => void;
   detailOpen: boolean;
@@ -88,6 +88,8 @@ export default function DetailPanel({
   onTagsChange,
 }: DetailPanelProps) {
   const [practiceTextAnswer, setPracticeTextAnswer] = useState('');
+  const [confirmAnswer, setConfirmAnswer] = useState(false);
+  useEffect(() => { setConfirmAnswer(false); }, [editing, question?.id]);
   const waitingForOCR = !!question && !question.stem.trim() && ['queued', 'processing', 'pending'].includes(question.ocrStatus);
   const manualAnalysisPending = question?.parseSource === 'manual_corrected' && question.analysisStatus === 'pending';
 
@@ -115,7 +117,7 @@ export default function DetailPanel({
   ), [question?.options, questionType]);
   const optionCount = question?.options?.length ?? 0;
   const selectedAnswers = useMemo(() => new Set((userSelectedOption ?? '').split(',').map((value) => value.trim()).filter(Boolean)), [userSelectedOption]);
-  const correctAnswers = useMemo(() => new Set((question?.correctAnswer ?? '').split(/[,，、;；\s]+/).map((value) => value.trim()).filter(Boolean)), [question?.correctAnswer]);
+  const correctAnswers = useMemo(() => new Set((question?.referenceAnswer ?? '').split(/[,，、;；\s]+/).map((value) => value.trim()).filter(Boolean)), [question?.referenceAnswer]);
 
   const detailOptions: DetailOption[] = useMemo(
     () =>
@@ -123,7 +125,7 @@ export default function DetailPanel({
         key: option.key,
         content: option.content,
         isCorrect: showAnswer && correctAnswers.has(option.key),
-        isWrong: showAnswer && selectedAnswers.has(option.key) && !correctAnswers.has(option.key),
+        isWrong: showAnswer && correctAnswers.size > 0 && selectedAnswers.has(option.key) && !correctAnswers.has(option.key),
       })),
     [correctAnswers, displayOptions, selectedAnswers, showAnswer],
   );
@@ -210,8 +212,11 @@ export default function DetailPanel({
     if (warnings.includes('ocr_math_layout_review_recommended')) {
       notices.push('请核对公式和上下标');
     }
+    if (question?.practiceAvailability === 'calibrate' && !notices.length) {
+      notices.push('题干或选项需校准');
+    }
     return Array.from(new Set(notices));
-  }, [question?.qualityStatus, question?.structureWarnings]);
+  }, [question?.qualityStatus, question?.structureWarnings, question?.practiceAvailability]);
 
   function resetQuestionDraft() {
     setDraftStem(question?.stem ?? '');
@@ -268,6 +273,7 @@ export default function DetailPanel({
               className={cx('outline-button', !showAnswer && 'is-highlight')}
               type="button"
               onClick={onToggleAnswer}
+              disabled={!question || (showAnswer && !!question.practiceAvailability && question.practiceAvailability !== 'ready')}
             >
               {showAnswer ? <EditIcon size={12} /> : <RefreshIcon size={12} />}
               {showAnswer ? '重新练习' : '查看答案'}
@@ -284,7 +290,7 @@ export default function DetailPanel({
               <EditIcon size={12} />
               {editing ? '取消' : '编辑'}
             </button>
-            <button className="filled-button" type="button" onClick={onSaveQuestion} disabled={!question || !editing || saving}>
+            <button className="filled-button" type="button" onClick={() => onSaveQuestion(confirmAnswer)} disabled={!question || !editing || saving}>
               <CheckIcon size={12} />
               {saving ? '保存中…' : '保存'}
             </button>
@@ -304,7 +310,7 @@ export default function DetailPanel({
                 <span className={cx('status-pill', question?.analysisStatus === 'completed' && !question.analysisStale && !analysis?.isStale && 'is-success')}>
                   {question?.ocrStatus === 'failed' ? '等待识别恢复' : question?.analysisStale || analysis?.isStale ? '解析待更新' : analysisStatusLabel(question?.analysisStatus)}
                 </span>
-                {question?.ocrStatus === 'failed' ? (
+                {question?.ocrStatus === 'failed' && question.imagePath ? (
                   <button className="text-button" type="button" onClick={onRetryOCR}>重试识别</button>
                 ) : null}
                 {question?.analysisStatus === 'failed' ? (
@@ -337,6 +343,9 @@ export default function DetailPanel({
                   {structureNotices.map((notice) => (
                     <p key={notice}>{notice}</p>
                   ))}
+                  {question?.practiceAvailability === 'calibrate' && <button type="button" className="text-button" onClick={() => {
+                    resetQuestionDraft(); setEditing(true);
+                  }}>原图对照校准</button>}
                   {question?.structureConfidence != null ? <span>识别置信度：{Math.round(question.structureConfidence * 100)}%</span> : null}
                 </div>
               </div>
@@ -360,7 +369,7 @@ export default function DetailPanel({
                 }}>
                   <header className="source-image-toolbar"><h2>原图对照校准</h2><div className="note-actions">
                     <button autoFocus type="button" className="outline-button" disabled={saving} onClick={() => { resetQuestionDraft(); setEditing(false); }}>取消校准</button>
-                    <button type="button" className="filled-button" disabled={saving} onClick={onSaveQuestion}>{saving ? '保存中…' : '保存校准'}</button>
+                    <button type="button" className="filled-button" disabled={saving} onClick={() => onSaveQuestion(confirmAnswer)}>{saving ? '保存中…' : '保存校准'}</button>
                   </div></header>
                   <p>修改题干、题型、选项或答案后，已有解析可能需要更新。保存不会自动调用模型。</p>
                   {structureNotices.length ? <div className="structure-warning-panel">{structureNotices.join('；')}</div> : null}
@@ -391,6 +400,9 @@ export default function DetailPanel({
                       <input className="form-input" value={draftAnswer} onChange={(e) => setDraftAnswer(e.target.value)} />
                     )}
                   </label>
+                  {draftAnswer.trim() && draftAnswer === question?.correctAnswer ? <label>
+                    <input type="checkbox" checked={confirmAnswer} onChange={e => setConfirmAnswer(e.target.checked)} /> 确认此答案适用于当前题面
+                  </label> : null}
                   <div className="form-field">
                     <div className="option-edit-header">
                       <span className="form-label">选项</span>
@@ -475,9 +487,9 @@ export default function DetailPanel({
                 <span>正确答案</span>
                 {textQuestion ? (
                   <div className="answer-row-content">
-                    <MarkdownRenderer content={question?.correctAnswer ?? '未设置'} />
+                    <MarkdownRenderer content={question?.referenceAnswer || '待核对'} />
                   </div>
-                ) : <strong>{question?.correctAnswer ?? '未设置'}</strong>}
+                ) : <strong>{question?.referenceAnswer || '待核对'}</strong>}
               </div>
             )}
           </section>
@@ -488,7 +500,7 @@ export default function DetailPanel({
             <h3 className="analysis-panel-title">解析</h3>
             {analysis?.isStale ? <p className="structure-warning-panel">以下是校准前的历史解析，请核对后使用。</p> : null}
             {!analysis && question?.ocrStatus === 'failed' ? (
-              <div className="analysis-placeholder" role="alert">识别失败，请重试或校准</div>
+              <div className="analysis-placeholder" role="alert">{question.imagePath ? '识别失败，请重试或校准' : '原图未保存，请重新导入图片或手动校准。'}</div>
             ) : null}
             {!analysis && question?.ocrStatus !== 'failed' && ['queued', 'processing', 'pending'].includes(question?.analysisStatus ?? '') ? (
               <div className="analysis-placeholder" role="status">{manualAnalysisPending ? '待解析' : waitingForOCR ? '识别中' : '解析中'}</div>

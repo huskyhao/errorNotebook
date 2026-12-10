@@ -7,6 +7,7 @@ import (
 
 	"erro-notebook/backend/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type LearningStateRepository struct {
@@ -63,68 +64,80 @@ func (r *LearningStateRepository) DeleteByQuestionID(questionID int64) error {
 	return nil
 }
 
-func (r *LearningStateRepository) DueForReview(now time.Time, limit int) ([]models.QuestionLearningState, error) {
-	var states []models.QuestionLearningState
-	if err := r.db.
-		Preload("Question.Options").
-		Where("next_review_at IS NOT NULL AND next_review_at <= ?", now).
-		Order("next_review_at asc").
-		Limit(limit).
-		Find(&states).Error; err != nil {
-		return nil, fmt.Errorf("list due learning states: %w", err)
+// Read past unready imports without loading the whole question bank or applying
+// the recommendation limit before validating the options and OCR warnings.
+func firstMatching[T any](query *gorm.DB, limit int, keep func(*T) bool) ([]T, error) {
+	matched := make([]T, 0, limit)
+	pageSize := max(16, limit)
+	for offset := 0; len(matched) < limit; offset += pageSize {
+		var page []T
+		if err := query.Session(&gorm.Session{}).Offset(offset).Limit(pageSize).Find(&page).Error; err != nil {
+			return nil, err
+		}
+		for i := range page {
+			if keep(&page[i]) {
+				matched = append(matched, page[i])
+				if len(matched) == limit {
+					break
+				}
+			}
+		}
+		if len(page) < pageSize {
+			break
+		}
 	}
-	return states, nil
+	return matched, nil
 }
 
-func (r *LearningStateRepository) RecentWrong(limit int) ([]models.QuestionLearningState, error) {
-	var states []models.QuestionLearningState
-	if err := r.db.
-		Preload("Question.Options").
-		Where("wrong_count > 0").
-		Order("COALESCE(last_practiced_at, updated_at) desc").
-		Limit(limit).
-		Find(&states).Error; err != nil {
-		return nil, fmt.Errorf("list recent wrong states: %w", err)
-	}
-	return states, nil
+func practiceFields(query *gorm.DB) *gorm.DB {
+	return query.Select("questions.id, questions.stem, questions.question_type, questions.source_type, questions.ocr_status, questions.structure_warnings")
 }
 
-func (r *LearningStateRepository) WithWeaknessTags(limit int) ([]models.QuestionLearningState, error) {
-	var states []models.QuestionLearningState
-	if err := r.db.
-		Preload("Question.Options").
-		Where("weakness_tags IS NOT NULL AND weakness_tags <> '' AND weakness_tags <> '[]'").
-		Order("wrong_count desc, updated_at desc").
-		Limit(limit).
-		Find(&states).Error; err != nil {
-		return nil, fmt.Errorf("list weak point states: %w", err)
-	}
-	return states, nil
+func readyStates(query *gorm.DB, limit int, ready func(*models.Question) bool) ([]models.QuestionLearningState, error) {
+	query = query.Select("question_id, weakness_tags").Preload("Question", practiceFields).Preload("Question.Options")
+	return firstMatching(query, limit, func(state *models.QuestionLearningState) bool { return ready(&state.Question) })
 }
 
-func (r *LearningStateRepository) NewQuestions(limit int) ([]models.Question, error) {
-	var questions []models.Question
-	if err := r.db.
-		Model(&models.Question{}).
-		Preload("Options").
+func (r *LearningStateRepository) DueForReview(now time.Time, limit int, ready func(*models.Question) bool) ([]models.QuestionLearningState, int64, error) {
+	var states []models.QuestionLearningState
+	var total int64
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		due := tx.Model(&models.QuestionLearningState{}).Where("next_review_at <= ?", now)
+		if err := due.Count(&total).Error; err != nil {
+			return err
+		}
+		var err error
+		states, err = readyStates(due.Order("next_review_at ASC, question_id ASC"), limit, ready)
+		return err
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("list due learning states: %w", err)
+	}
+	return states, total, nil
+}
+
+func (r *LearningStateRepository) RecentWrong(limit int, ready func(*models.Question) bool) ([]models.QuestionLearningState, error) {
+	query := r.db.Where("wrong_count > 0").Order("COALESCE(last_practiced_at, updated_at) DESC, question_id DESC")
+	return readyStates(query, limit, ready)
+}
+
+func (r *LearningStateRepository) WithWeaknessTags(limit int, ready func(*models.Question) bool) ([]models.QuestionLearningState, error) {
+	query := r.db.Where("JSON_LENGTH(weakness_tags) > 0").Order("wrong_count DESC, updated_at DESC, question_id DESC")
+	return readyStates(query, limit, ready)
+}
+
+func (r *LearningStateRepository) NewQuestions(limit int, ready func(*models.Question) bool) ([]models.Question, error) {
+	query := practiceFields(r.db.Model(&models.Question{})).Preload("Options").
 		Joins("LEFT JOIN question_learning_states ON question_learning_states.question_id = questions.id").
 		Where("question_learning_states.id IS NULL OR question_learning_states.last_practiced_at IS NULL").
-		Order("questions.id desc").
-		Limit(limit).
-		Find(&questions).Error; err != nil {
-		return nil, fmt.Errorf("list new questions: %w", err)
-	}
-	return questions, nil
+		Order("questions.id DESC")
+	return firstMatching(query, limit, ready)
 }
 
-func (r *LearningStateRepository) MixedQuestions(limit int) ([]models.Question, error) {
-	var questions []models.Question
-	if err := r.db.
-		Preload("Options").
-		Order("RAND()").
-		Limit(limit).
-		Find(&questions).Error; err != nil {
-		return nil, fmt.Errorf("list mixed questions: %w", err)
-	}
-	return questions, nil
+func (r *LearningStateRepository) MixedQuestions(limit int, ready func(*models.Question) bool) ([]models.Question, error) {
+	// One shuffle per request. Unready questions may force a second page,
+	// which must use the same order as the first.
+	shuffle := clause.OrderBy{Expression: gorm.Expr("CRC32(CONCAT(?, ':', questions.id)), questions.id", time.Now().UnixNano())}
+	query := practiceFields(r.db.Model(&models.Question{})).Preload("Options").Clauses(shuffle)
+	return firstMatching(query, limit, ready)
 }

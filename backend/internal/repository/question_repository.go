@@ -34,6 +34,22 @@ func (r *QuestionRepository) CreateAnalysis(analysis *models.Analysis) error {
 	return r.db.Create(analysis).Error
 }
 
+func (r *QuestionRepository) LatestAnalysis(id int64) (*models.Analysis, error) {
+	return NewAnalysisRepository(r.db).GetLatestByQuestionID(id)
+}
+
+func (r *QuestionRepository) Jobs() *JobRepository {
+	return NewJobRepository(r.db)
+}
+
+func (r *QuestionRepository) SubmittedAttempt(questionID, itemID int64) (*models.PracticeSessionQuestion, error) {
+	var item models.PracticeSessionQuestion
+	err := r.db.Joins("JOIN practice_sessions s ON s.id = practice_session_questions.session_id").
+		Where("s.status = 'submitted' AND practice_session_questions.id = ? AND question_id = ?", itemID, questionID).
+		Take(&item).Error
+	return &item, err
+}
+
 func (r *QuestionRepository) Create(question *models.Question) error {
 	if err := r.db.Create(question).Error; err != nil {
 		return fmt.Errorf("create question: %w", err)

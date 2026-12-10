@@ -23,8 +23,11 @@ export type QuestionItem = {
   stem: string;
   questionType: string;
   correctAnswer?: string | null;
+  referenceAnswer?: string;
+  referenceAnswerSource?: 'manual' | 'analysis';
   userAnswer?: string | null;
   ocrStatus: string;
+  practiceAvailability?: 'ready' | 'recognizing' | 'calibrate' | 'failed';
   analysisStatus: string;
   analysisStale?: boolean;
   imagePath?: string | null;
@@ -147,13 +150,8 @@ export type CategoryTreeNode = {
 };
 export type NavItem = { key: string; label: string; icon: React.ReactNode; path?: string };
 export type PromptAction = { key: string; label: string; prompt: string; icon: React.ReactNode };
-export type AgentActionName = 'diagnose_mistake' | 'explain_alternative' | 'hint' | 'suggest_taxonomy' | 'generate_similar_question' | 'grade_subjective_answer';
-export type AgentActionResponse = {
-  traceId: string;
-  questionId: number;
-  action: AgentActionName;
-  status: 'completed' | 'needs_input' | 'needs_review' | 'failed';
-  result?: {
+export type AgentActionName = 'diagnose_mistake' | 'explain_alternative' | 'hint' | 'suggest_taxonomy' | 'generate_similar_question' | 'grade_subjective_answer' | 'study_review';
+export type AgentActionResponse<Result = {
     mistakeReason?: string;
     reasonType?: string;
     evidence?: string[];
@@ -182,9 +180,22 @@ export type AgentActionResponse = {
     feedback?: string;
     uncertainties?: string[];
     requiresHumanReview?: boolean;
-  };
+}> = {
+  traceId: string;
+  questionId: number;
+  action: AgentActionName;
+  status: 'completed' | 'needs_input' | 'needs_review' | 'failed';
+  result?: Result | null;
   warnings?: string[];
   error?: { code?: string; message?: string };
+};
+
+export type StudyReviewPlan = {
+  reviewFocus: string;
+  evidence: Array<{ source: 'question' | 'attempt' | 'reference_answer' | 'analysis'; quote: string }>;
+  reviewSteps: string[];
+  selfCheckQuestion: string;
+  selfCheckCriteria: string[];
 };
 
 export type PracticeSessionListItem = {
@@ -192,7 +203,9 @@ export type PracticeSessionListItem = {
   name: string;
   status: 'in_progress' | 'submitted';
   totalCount: number;
+  answeredCount?: number;
   correctCount: number;
+  gradedCount: number;
   createdAt: string;
 };
 
@@ -201,8 +214,8 @@ export type PracticeSessionQDetail = {
   orderIndex: number;
   userAnswer?: string | null;
   isCorrect?: boolean | null;
-  status: 'unanswered' | 'answered' | 'skipped' | 'correct' | 'wrong' | 'manual_required' | 'ungraded';
-  gradingStatus?: 'ungraded' | 'auto_graded' | 'manual_required' | 'llm_suggested';
+  status: 'unanswered' | 'answered' | 'skipped' | 'correct' | 'wrong' | 'manual_required' | 'ungraded' | 'needs_review';
+  gradingStatus?: 'ungraded' | 'auto_graded' | 'manual_required' | 'llm_suggested' | 'needs_review';
   gradingComment?: string | null;
   question: QuestionBrief;
 };
@@ -229,11 +242,14 @@ export type PracticeSessionQResult = {
   orderIndex: number;
   userAnswer?: string | null;
   correctAnswer?: string | null;
+  previousAnswer?: string | null;
+  mistakeReason?: string;
+  reviewWarning?: string;
   isCorrect?: boolean | null;
-  status: 'unanswered' | 'answered' | 'skipped' | 'correct' | 'wrong' | 'manual_required' | 'ungraded';
+  status: PracticeSessionQDetail['status'];
   score?: number | null;
   maxScore?: number | null;
-  gradingStatus?: 'ungraded' | 'auto_graded' | 'manual_required' | 'llm_suggested';
+  gradingStatus?: PracticeSessionQDetail['gradingStatus'];
   gradingComment?: string | null;
   question: QuestionFull;
 };
@@ -253,6 +269,7 @@ export type PracticeSessionResult = {
   totalCount: number;
   correctCount: number;
   scorePercent: number;
+  gradedCount: number;
   createdAt: string;
   questions: PracticeSessionQResult[];
 };
@@ -273,6 +290,7 @@ export type PracticeRecommendationGroup = {
   reason: string;
   questionIds: number[];
   count: number;
+  totalCount?: number;
 };
 
 export type DetailOption = { key: string; content: string; isCorrect?: boolean; isWrong?: boolean };
